@@ -1,0 +1,5 @@
+[toolchain]
+# Host toolchain for the LiteSVM tests, clippy and rustfmt; no IDL is built. SBF builds run on platform-tools v1.54.
+channel = "1.98.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

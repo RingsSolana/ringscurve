@@ -1,0 +1,65 @@
+[package]
+name = "rings_curve"
+version = "0.1.0"
+description = "Rings Curve: a constant-product bonding curve from a 30 SOL to a 420 SOL market cap (0.3 to 4.2 SOL with the devnet feature), one per mint"
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib", "lib"]
+name = "rings_curve"
+
+[features]
+default = []
+# curve on 1/100 of the SOL, same tokens: 0.3 -> 4.2 SOL mcap. this is what devnet runs
+devnet = []
+cpi = ["no-entrypoint"]
+no-entrypoint = []
+no-log-ix-name = []
+# anchor's macros check for it, but there's no IDL: Launch and Tail have hand-written codecs and no IdlBuild impl,
+# so a build with it doesn't compile. clients follow the codecs in src/lib.rs
+idl-build = ["anchor-lang/idl-build", "anchor-spl/idl-build"]
+anchor-debug = []
+custom-heap = []
+custom-panic = []
+
+[dependencies]
+anchor-lang = { version = "1.2.0", features = ["init-if-needed"] }
+anchor-spl = { version = "1.2.0", features = ["token", "associated_token"] }
+solana-sha256-hasher = { version = "3.1", features = ["sha2"] }
+
+[dev-dependencies]
+litesvm = "0.18.1"
+solana-message = { version = "4.2", features = ["wincode"] }
+solana-transaction = "4.1"
+solana-signer = "3.0"
+solana-keypair = "3.1"
+solana-account = "4.3"
+# the agave crates under litesvm stay on ~4.3, 4.4.0 changed their API. litesvm 0.18.1 asks for ^4.3.0, the 0.18.2
+# in Cargo.lock pins its direct ones to ~4.3.2 itself
+agave-feature-set = "~4.3"
+agave-reserved-account-keys = "~4.3"
+solana-program-runtime = "~4.3"
+solana-bpf-loader-program = "~4.3"
+solana-builtins = "~4.3"
+solana-builtins-default-costs = "~4.3"
+solana-compute-budget = "~4.3"
+solana-compute-budget-instruction = "~4.3"
+solana-compute-budget-program = "~4.3"
+solana-fee = "~4.3"
+solana-transaction-context = "~4.3"
+solana-system-program = "~4.3"
+solana-syscalls = "~4.3"
+solana-svm-feature-set = "~4.3"
+solana-svm-callback = "~4.3"
+solana-svm-log-collector = "~4.3"
+solana-svm-timings = "~4.3"
+solana-svm-type-overrides = "~4.3"
+solana-svm-measure = "~4.3"
+solana-vote-program = "~4.3"
+solana-runtime-transaction = "~4.3"
+solana-zk-elgamal-proof-program = "~4.3"
+solana-zk-token-proof-program = "~4.3"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }

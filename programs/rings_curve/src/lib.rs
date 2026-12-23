@@ -1,0 +1,2023 @@
+//! rings_curve: one constant-product bonding curve per mint, 30 -> 420 SOL mcap (devnet builds: /100), then a pool
+//! on its real reserves. Every trade runs inside our own ring of Helius's shielded pool.
+//!
+//! - `create` mints all 1B tokens (6 dec) to the curve, immutable metadata, mint authority dropped. Paid with the
+//!   creator's SOL from the ring so no wallet of theirs shows up. `create_and_buy` adds the creator's first buy.
+//! - fees in SOL: 0.8% platform (legacy coins 1%), +0.7% on coins with rewards or a floor. Those can also open at a
+//!   higher fee, the extra goes where the 0.7% goes. The platform never takes more than its 0.8%.
+//! - the buy that takes the last curve token bonds it (88.58 SOL vs 210.9M tokens). The 18.68 SOL no sale can take
+//!   out is the boost: 15 SOL buys and burns over the first 5 min, the rest goes to the platform.
+//! - floor coins (rising floor vow) keep their 0.7% as a floor under every token. `hand_in` pays 98% of a share of
+//!   it and burns the tokens, so the floor per token only goes up.
+//! - relayer only: create, create_and_buy, buy, sell, hand_in, stake, payout, refill. anyone: exit, boost, and
+//!   unstake/claim_creator with the stake/creator key signing. upgrade authority: set_relayer, init_ring, claim_fees,
+//!   and close_curve on devnet builds.
+//! - tokens only leave the ring into the curve (sell, hand_in, stake) and no note gets made outside it. Proofs or
+//!   stake/creator keys fix where things pay out, the relayer cant redirect them. Public: reserves, metadata and
+//!   trade sizes.
+
+use anchor_lang::prelude::*;
+use anchor_lang::solana_program::{
+    instruction::{get_stack_height, Instruction, TRANSACTION_LEVEL_STACK_HEIGHT},
+    program::{invoke, invoke_signed},
+};
+use anchor_lang::system_program;
+use anchor_spl::associated_token::AssociatedToken;
+use anchor_spl::token::spl_token::instruction::AuthorityType;
+use anchor_spl::token::{self, Mint, MintTo, SetAuthority, Token, TokenAccount};
+use solana_sha256_hasher::hash;
+use std::io::{ErrorKind, Read, Result as IoResult, Write};
+
+pub mod math;
+
+use math::MathError;
+
+declare_id!("BGKujTTHo42nrHgaU6hJ9X8Wuzy2rMNwaiQssfvqring");
+
+pub const CURVE_SEED: &[u8] = b"curve";
+pub const SOL_SEED: &[u8] = b"sol";
+pub const EXIT_SEED: &[u8] = b"exit";
+pub const CONFIG_SEED: &[u8] = b"config";
+pub const METADATA_SEED: &[u8] = b"metadata";
+pub const STAKE_SEED: &[u8] = b"stake";
+
+/// metaplex limits, bytes
+pub const NAME_MAX: usize = 32;
+pub const SYMBOL_MAX: usize = 10;
+pub const URI_MAX: usize = 200;
+/// Relay fee cap on trades, hand ins, exits, stakes and creator claims. A sig + one nullifier costs 10k lamports
+/// on devnet.
+pub const MAX_RELAY_FEE: u64 = 1_000_000;
+/// Metaplex metadata, and token-2022 whose token accounts `ring_call` checks too.
+pub const METADATA_PROGRAM: Pubkey = pubkey!("metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s");
+pub const TOKEN_2022: Pubkey = pubkey!("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
+/// Helius shielded pool and the ix tags we call on it.
+pub const POOL_PROGRAM: Pubkey = pubkey!("ring1GaLCuJnkUMVkX2JeZLTTX17wKsV4fZmPVzXANW");
+pub const CREATE_SPL_INTERFACE: u8 = 7;
+pub const CREATE_RING_CONFIG: u8 = 8;
+pub const RING_DEPOSIT: u8 = 18;
+pub const RING_TRANSACT: u8 = 19;
+/// Our ring's config is this program's `ring_auth` pda, so only we can sign as it.
+pub const RING_AUTH_SEED: &[u8] = b"ring_auth";
+pub const RING_CONFIG: Pubkey = pubkey!("2KXWKvDunyWRzFhDAVr9q7KVLJBGzary1sr7HoaYb6zm");
+pub const RING_AUTH_BUMP: u8 = 255;
+
+/// Domain tags for the terms a payment signs (`check_terms`).
+pub const BUY_TERMS: &[u8] = b"rings-curve/buy";
+pub const SELL_TERMS: &[u8] = b"rings-curve/sell";
+pub const CREATE_BUY_TERMS: &[u8] = b"rings-curve/create-buy";
+pub const CREATE_TERMS: &[u8] = b"rings-curve/create";
+pub const STAKE_TERMS: &[u8] = b"rings-curve/stake";
+pub const HAND_IN_TERMS: &[u8] = b"rings-curve/hand-in";
+/// Domain tag for the payout record chain (`link`).
+pub const PAYOUT_LINK: &[u8] = b"rings-curve/payout";
+
+/// `Payee` kinds: no rewards, stakers, the creator's key, or the coin's own floor (see `hand_in`).
+pub const NO_REWARDS: u8 = 0;
+pub const HOLDERS: u8 = 1;
+pub const CREATOR: u8 = 2;
+pub const FLOOR: u8 = 3;
+/// 1 token
+pub const MIN_STAKE: u64 = 1_000_000;
+/// Relay fee cap on payout, refill and unstake.
+pub const MAX_PAYOUT_FEE: u64 = 20_000;
+/// Least a stake must be owed before a payout goes out.
+pub const PAYOUT_MIN: u64 = 100_000;
+/// Float a stake tries to keep above rent for refill fees, payouts top it up. Holder's SOL, back on unstake.
+pub const REFILL_SOL: u64 = 100_000;
+
+/// Recipient of a ring deposit, built by the members wallet. `owner_utxo_hash` = Poseidon(owner hash, blinding) so
+/// nothing in here names the owner. The pool publishes it as is.
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, PartialEq, Eq, Debug)]
+pub struct RingRecipient {
+    pub view_tag: [u8; 32],
+    pub owner_utxo_hash: [u8; 32],
+    pub ring_data_hash: [u8; 32],
+    pub tx_viewing_pk: [u8; 33],
+    pub salt: [u8; 16],
+    pub ciphertext: Vec<u8>,
+}
+
+/// Opening fee: `fee_bps` decaying to the base fee over `seconds` (`math::opening_fee`), both sides, gone once bonded
+/// (the bonding buy still pays it). All zeros = none, encoded as 0 bytes so old accounts and calls still decode.
+/// New ones need a payee, the extra is theirs. Old coins w/o one keep sending it to the platform.
+#[derive(InitSpace, Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Opening {
+    pub fee_bps: u16,
+    pub seconds: u32,
+}
+
+impl Opening {
+    fn allowed(&self, base: u16) -> bool {
+        *self == Opening::default()
+            || (self.fee_bps > base && self.fee_bps <= math::OPENING_MAX_BPS && (1..=math::OPENING_MAX_SECONDS).contains(&self.seconds))
+    }
+
+    fn write_full<W: Write>(&self, w: &mut W) -> IoResult<()> {
+        w.write_all(&self.fee_bps.to_le_bytes())?;
+        w.write_all(&self.seconds.to_le_bytes())
+    }
+}
+
+impl AnchorSerialize for Opening {
+    fn serialize<W: Write>(&self, w: &mut W) -> IoResult<()> {
+        if *self == Opening::default() {
+            return Ok(());
+        }
+        self.write_full(w)
+    }
+}
+
+impl AnchorDeserialize for Opening {
+    fn deserialize_reader<R: Read>(r: &mut R) -> IoResult<Opening> {
+        // NOTE: plain read() on purpose, 0 bytes back = no opening (legacy data), 1-5 is junk
+        let mut b = [0u8; 6];
+        match r.read(&mut b)? {
+            0 => Ok(Opening::default()),
+            6 => Ok(Opening { fee_bps: u16::from_le_bytes([b[0], b[1]]), seconds: u32::from_le_bytes([b[2], b[3], b[4], b[5]]) }),
+            _ => Err(ErrorKind::InvalidData.into()),
+        }
+    }
+}
+
+/// Where the 0.7% rewards (and an opening fee's extra) go. `key` is only used for CREATOR, it signs the claims. FLOOR
+/// keeps them in the coin.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Payee {
+    pub kind: u8,
+    pub key: Pubkey,
+}
+
+/// Optional create args. Only encoded when set (opening in full if a payee follows) so older clients' calls decode:
+/// nothing, the opening (fee_bps u16 + seconds u32, LE), or the opening + the payee kind byte (+ the key for CREATOR).
+/// Hand-written codec, no IDL describes it or `Tail`, clients write these bytes themselves.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Launch {
+    pub opening: Opening,
+    pub payee: Payee,
+}
+
+impl From<Opening> for Launch {
+    fn from(opening: Opening) -> Launch {
+        Launch { opening, payee: Payee::default() }
+    }
+}
+
+impl Launch {
+    fn fee_bps(&self) -> u16 {
+        if self.payee.kind == NO_REWARDS {
+            math::FEE_BPS
+        } else {
+            math::FEE_BPS + math::REWARDS_BPS
+        }
+    }
+
+    /// Creator key, if any. The create payment has to sign it.
+    fn creator(&self) -> Option<Pubkey> {
+        if self.payee.kind == CREATOR {
+            return Some(self.payee.key);
+        }
+        None
+    }
+}
+
+impl AnchorSerialize for Launch {
+    fn serialize<W: Write>(&self, w: &mut W) -> IoResult<()> {
+        if self.payee.kind == NO_REWARDS {
+            return self.opening.serialize(w);
+        }
+        self.opening.write_full(w)?;
+        w.write_all(&[self.payee.kind])?;
+        if self.payee.kind == CREATOR {
+            self.payee.key.serialize(w)?;
+        }
+        Ok(())
+    }
+}
+
+impl AnchorDeserialize for Launch {
+    fn deserialize_reader<R: Read>(r: &mut R) -> IoResult<Launch> {
+        let opening = Opening::deserialize_reader(r)?;
+        let mut kind = [0u8; 1];
+        if r.read(&mut kind)? == 0 {
+            return Ok(Launch { opening, payee: Payee::default() });
+        }
+        let key = match kind[0] {
+            HOLDERS | FLOOR => Pubkey::default(),
+            CREATOR => Pubkey::deserialize_reader(r)?,
+            _ => return Err(ErrorKind::InvalidData.into()),
+        };
+        Ok(Launch { opening, payee: Payee { kind: kind[0], key } })
+    }
+}
+
+/// Per coin rewards. `held` = reward lamports still in the SOL vault, counted seperate from `fees_owed`. Creator coins
+/// can claim all of it. Holder coins: an hour's take waits in `pot`, then streams out over the next hour to the
+/// `staked` tokens pro rata, `acc` = paid per token unit so far, x 2^64 (`math::Stream`). Floor coins: `held` is
+/// the floor itself, hand ins take out what they get (`paid`, `claims` counts them).
+#[derive(AnchorSerialize, AnchorDeserialize, InitSpace, Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Rewards {
+    pub kind: u8,
+    pub key: Pubkey,
+    pub held: u64,
+    pub paid: u64,
+    pub stakes: u32,
+    pub claims: u32,
+    pub pot: u64,
+    pub stream: u64,
+    pub streamed: u64,
+    pub window_end: i64,
+    pub staked: u64,
+    pub acc: u128,
+}
+
+impl Rewards {
+    fn new(payee: Payee, now: i64) -> Rewards {
+        match payee.kind {
+            HOLDERS => Rewards { kind: HOLDERS, window_end: math::window_end(now), ..Rewards::default() },
+            CREATOR => Rewards { kind: CREATOR, key: payee.key, ..Rewards::default() },
+            FLOOR => Rewards { kind: FLOOR, ..Rewards::default() },
+            _ => Rewards::default(),
+        }
+    }
+
+    /// Runs the holders' stream upto `now`, returns the new `acc`.
+    fn advance(&mut self, now: i64) -> Result<u128> {
+        let mut s = math::Stream {
+            pot: self.pot,
+            stream: self.stream,
+            streamed: self.streamed,
+            window_end: self.window_end,
+            staked: self.staked,
+            acc: self.acc,
+        };
+        s.advance(now).map_err(math_error)?;
+        (self.pot, self.stream, self.streamed, self.window_end, self.staked, self.acc) = (s.pot, s.stream, s.streamed, s.window_end, s.staked, s.acc);
+        Ok(s.acc)
+    }
+
+    /// Books the rewards' cut of a trade's `fee` (charged at `fee_bps`) and returns it, 0 on coins without rewards.
+    fn collect(&mut self, fee: u64, fee_bps: u16, now: i64) -> Result<u64> {
+        if self.kind == NO_REWARDS {
+            return Ok(0);
+        }
+        let part = math::rewards_part(fee, fee_bps);
+        if self.kind == HOLDERS {
+            self.advance(now)?;
+            self.pot = self.pot.checked_add(part).ok_or(CurveError::Overflow)?;
+        }
+        self.held = self.held.checked_add(part).ok_or(CurveError::Overflow)?;
+        Ok(part)
+    }
+}
+
+/// Variable tail of a curve account. Each part is only written when set so legacy curve accounts still fit:
+/// the opening (6 bytes or nothing), then the rewards, with the opening written in full before them.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Tail {
+    pub opening: Opening,
+    pub rewards: Rewards,
+}
+
+impl Space for Tail {
+    const INIT_SPACE: usize = Opening::INIT_SPACE + Rewards::INIT_SPACE;
+}
+
+impl AnchorSerialize for Tail {
+    fn serialize<W: Write>(&self, w: &mut W) -> IoResult<()> {
+        if self.rewards == Rewards::default() {
+            return self.opening.serialize(w);
+        }
+        self.opening.write_full(w)?;
+        self.rewards.serialize(w)
+    }
+}
+
+impl AnchorDeserialize for Tail {
+    fn deserialize_reader<R: Read>(r: &mut R) -> IoResult<Tail> {
+        let opening = Opening::deserialize_reader(r)?;
+        let mut first = [0u8; 1];
+        if r.read(&mut first)? == 0 {
+            return Ok(Tail { opening, rewards: Rewards::default() });
+        }
+        let rewards = Rewards::deserialize_reader(&mut (&first[..]).chain(&mut *r))?;
+        Ok(Tail { opening, rewards })
+    }
+}
+
+#[program]
+pub mod rings_curve {
+    use super::*;
+
+    /// Upgrade authority only. Sets the one relayer allowed to send creates, trades, hand ins, stakes, payouts and
+    /// refills.
+    pub fn set_relayer(ctx: Context<SetRelayer>, relayer: Pubkey) -> Result<()> {
+        let config = &mut ctx.accounts.config;
+        config.relayer = relayer;
+        config.bump = ctx.bumps.config;
+        emit!(RelayerSet { relayer });
+        Ok(())
+    }
+
+    /// New coin paid by `payment`, the creator's ring transfer of SOL into the curve's vault. The vault keeps its rent,
+    /// the rest pays the relayer back for the accounts and the tx. `launch` goes last so calls without it still work,
+    /// with a CREATOR payee the payment has to sign the key. Unlike `create_and_buy` it doesn't open the pool's vault
+    /// for the mint, which the first buy deposits into: clients send the pool's CREATE_SPL_INTERFACE in the same tx.
+    pub fn create<'info>(
+        ctx: Context<'info, Create<'info>>,
+        name: String,
+        symbol: String,
+        uri: String,
+        payment: Vec<u8>,
+        launch: Launch,
+    ) -> Result<()> {
+        match launch.creator() {
+            Some(key) => check_terms(CREATE_TERMS, (ctx.accounts.mint.key(), key), &payment)?,
+            None => {
+                // signed terms = a create_and_buy payment, here its buy lamports would just go to the relayer
+                let signed = payment.first() == Some(&RING_TRANSACT) && transfer_head(&mut Reader { data: &payment, at: 1 })?.is_some();
+                require!(!signed, CurveError::BadPayment);
+            }
+        }
+        make_coin(ctx.accounts, &ctx.bumps, ctx.remaining_accounts, name, symbol, uri, &payment, launch, 0)
+    }
+
+    /// `create` plus the creator's first buy of `buy` lamports in the same ix, before anyone else can trade. Pays the
+    /// base fee even if there's an opening. `payment` covers both and signs `buy`, `to` and the creator key if any.
+    /// Refused if the buy would bond. Also opens the pool's vault for the mint, `spl_bump` is its bump.
+    pub fn create_and_buy<'info>(
+        ctx: Context<'info, CreateAndBuy<'info>>,
+        name: String,
+        symbol: String,
+        uri: String,
+        buy: u64,
+        to: RingRecipient,
+        spl_bump: u8,
+        payment: Vec<u8>,
+        launch: Launch,
+    ) -> Result<()> {
+        require!(buy != 0, CurveError::TooSmall);
+        let terms = (ctx.accounts.create.mint.key(), ctx.accounts.tree.key(), buy, &to, None::<&RingRecipient>);
+        match launch.creator() {
+            Some(key) => check_terms(CREATE_BUY_TERMS, (terms, key), &payment)?,
+            None => check_terms(CREATE_BUY_TERMS, terms, &payment)?,
+        }
+        make_coin(&mut ctx.accounts.create, &ctx.bumps.create, ctx.remaining_accounts, name, symbol, uri, &payment, launch, buy)?;
+        let a = &ctx.accounts;
+        open_pool_vault(a)?;
+
+        let mut r = a.create.curve.reserves();
+        let b = math::buy(&r, buy).map_err(math_error)?;
+        require!(!b.bonds, CurveError::FirstBuyFills);
+        r.apply_buy(&b).map_err(math_error)?;
+        let c = &a.create;
+        let mint = c.mint.key();
+        let from = Source::Tokens {
+            bump: spl_bump,
+            curve: c.curve.to_account_info(),
+            token_program: c.token_program.to_account_info(),
+            mint: c.mint.to_account_info(),
+            vault: c.token_vault.to_account_info(),
+            pool_tokens: a.pool_tokens.to_account_info(),
+        };
+        ring_deposit(&c.pool_program, &a.tree, &a.ring_config, from, b.tokens_out, &to, &[CURVE_SEED, mint.as_ref(), &[ctx.bumps.create.curve]])?;
+
+        let c = &mut ctx.accounts.create;
+        c.token_vault.reload()?;
+        require!(c.token_vault.amount == math::TOTAL_SUPPLY - b.tokens_out, CurveError::BadPayment);
+        c.curve.record(&r, math::TOTAL_SUPPLY, b.fee, true, b.sol_in, b.tokens_out, 0, false)
+    }
+
+    /// Upgrade authority only. Creates our ring config in the pool with `authority` as the ring authority (it can
+    /// pause the ring). The pool activates it if its protocol config allows anyone's rings.
+    pub fn init_ring(ctx: Context<InitRing>) -> Result<()> {
+        let a = &ctx.accounts;
+        let mut data = Vec::with_capacity(65);
+        data.push(CREATE_RING_CONFIG);
+        data.extend_from_slice(crate::ID.as_ref());
+        data.extend_from_slice(a.authority.key().as_ref());
+        let ix = Instruction {
+            program_id: POOL_PROGRAM,
+            accounts: vec![
+                AccountMeta::new(a.payer.key(), true),
+                AccountMeta::new_readonly(a.protocol_config.key(), false),
+                AccountMeta::new(RING_CONFIG, true),
+                AccountMeta::new_readonly(a.system_program.key(), false),
+            ],
+            data,
+        };
+        invoke_signed(
+            &ix,
+            &[
+                a.payer.to_account_info(),
+                a.protocol_config.to_account_info(),
+                a.ring_config.to_account_info(),
+                a.system_program.to_account_info(),
+                a.pool_program.to_account_info(),
+            ],
+            &[&[RING_AUTH_SEED, &[RING_AUTH_BUMP]]],
+        )?;
+        return Ok(());
+    }
+
+    /// Buy with `payment`, the trader's ring transfer of SOL into the curve's vault. `relay_fee` goes to the relayer,
+    /// the rest buys at curve price into the ring for `to`, a bonding buy's unused SOL goes back in for `refund`.
+    /// Payment signs `to`, `refund` and `relay_fee` (not `min_tokens_out`). `spl_bump`: the pool vault's bump.
+    pub fn buy<'info>(
+        ctx: Context<'info, TradeRing<'info>>,
+        min_tokens_out: u64,
+        to: RingRecipient,
+        refund: Option<RingRecipient>,
+        spl_bump: u8,
+        relay_fee: u64,
+        payment: Vec<u8>,
+    ) -> Result<()> {
+        require!(payment.first() == Some(&RING_TRANSACT), CurveError::BadPayment);
+        check_terms(BUY_TERMS, (ctx.accounts.mint.key(), ctx.accounts.tree.key(), relay_fee, &to, refund.as_ref()), &payment)?;
+        let sol_before = ctx.accounts.sol_vault.lamports();
+        let tokens_before = ctx.accounts.token_vault.amount;
+        ring_call(&ctx.accounts.pool_program, ctx.remaining_accounts, &payment, None)?;
+        ctx.accounts.token_vault.reload()?;
+        require!(ctx.accounts.token_vault.amount == tokens_before, CurveError::BadPayment);
+        let paid = ctx.accounts.sol_vault.lamports().checked_sub(sol_before).ok_or(CurveError::BadPayment)?;
+        require!(paid > 0, CurveError::BadPayment);
+        require!(relay_fee <= MAX_RELAY_FEE && relay_fee < paid, CurveError::BadRelayFee);
+        let spend = paid - relay_fee;
+
+        let mut r = ctx.accounts.curve.trading(Clock::get()?.unix_timestamp);
+        let b = math::buy(&r, spend).map_err(math_error)?;
+        require!(b.tokens_out >= min_tokens_out, CurveError::Slippage);
+        r.apply_buy(&b).map_err(math_error)?;
+        // only > 0 on the buy that bonds
+        let back = spend - b.sol_in;
+
+        let a = &ctx.accounts;
+        a.deposit(a.tokens_from(spl_bump), b.tokens_out, &to)?;
+        if back > 0 {
+            let refund = refund.as_ref().ok_or(CurveError::NoRefundRecipient)?;
+            a.deposit(a.sol_from(), back, refund)?;
+        }
+        a.pay_relayer(relay_fee)?;
+
+        ctx.accounts.token_vault.reload()?;
+        require!(
+            Some(ctx.accounts.token_vault.amount) == tokens_before.checked_sub(b.tokens_out)
+                && Some(ctx.accounts.sol_vault.lamports()) == sol_before.checked_add(b.sol_in),
+            CurveError::BadPayment
+        );
+        let supply = ctx.accounts.mint.supply;
+        ctx.accounts.curve.record(&r, supply, b.fee, true, b.sol_in, b.tokens_out, relay_fee, b.bonds)
+    }
+
+    /// Sell whatever `payment` (the trader's ring transfer) lands in the curve's token account. `relay_fee` of the SOL
+    /// goes to the relayer, the rest into the ring for `to`. Payment signs `to` and `relay_fee`.
+    pub fn sell<'info>(ctx: Context<'info, TradeRing<'info>>, min_sol_out: u64, to: RingRecipient, relay_fee: u64, payment: Vec<u8>) -> Result<()> {
+        require!(payment.first() == Some(&RING_TRANSACT), CurveError::BadPayment);
+        check_terms(SELL_TERMS, (ctx.accounts.mint.key(), ctx.accounts.tree.key(), relay_fee, &to, None::<&RingRecipient>), &payment)?;
+        let sol_before = ctx.accounts.sol_vault.lamports();
+        let tokens_before = ctx.accounts.token_vault.amount;
+        let into = ctx.accounts.token_vault.key();
+        ring_call(&ctx.accounts.pool_program, ctx.remaining_accounts, &payment, Some(into))?;
+        require!(ctx.accounts.sol_vault.lamports() == sol_before, CurveError::BadPayment);
+        ctx.accounts.token_vault.reload()?;
+        let tokens_in = ctx.accounts.token_vault.amount.checked_sub(tokens_before).ok_or(CurveError::BadPayment)?;
+        require!(tokens_in > 0, CurveError::BadPayment);
+
+        let mut r = ctx.accounts.curve.trading(Clock::get()?.unix_timestamp);
+        let s = math::sell(&r, tokens_in).map_err(math_error)?;
+        r.apply_sell(&s).map_err(math_error)?;
+        require!(relay_fee <= MAX_RELAY_FEE && relay_fee < s.sol_out, CurveError::BadRelayFee);
+        let out = s.sol_out - relay_fee;
+        require!(out >= min_sol_out, CurveError::Slippage);
+
+        let a = &ctx.accounts;
+        a.deposit(a.sol_from(), out, &to)?;
+        a.pay_relayer(relay_fee)?;
+        require!(Some(ctx.accounts.sol_vault.lamports()) == sol_before.checked_sub(s.sol_out), CurveError::BadPayment);
+        let supply = ctx.accounts.mint.supply;
+        ctx.accounts.curve.record(&r, supply, s.fee, false, s.sol_out, tokens_in, relay_fee, false)
+    }
+
+    /// Floor coins only, curve or pool. Hands back whatever `payment` lands in the curve's token account for 98% of
+    /// its share of the floor (`math::hand_in`) and burns it, the 2% left lifts everyones floor. `relay_fee` comes
+    /// out of the SOL, the rest goes into the ring for `to`. Payment signs `to` and `relay_fee`.
+    pub fn hand_in<'info>(ctx: Context<'info, HandIn<'info>>, min_sol_out: u64, to: RingRecipient, relay_fee: u64, payment: Vec<u8>) -> Result<()> {
+        require!(payment.first() == Some(&RING_TRANSACT), CurveError::BadPayment);
+        require!(ctx.accounts.curve.tail.rewards.kind == FLOOR, CurveError::NoFloor);
+        check_terms(HAND_IN_TERMS, (ctx.accounts.mint.key(), ctx.accounts.tree.key(), relay_fee, &to, None::<&RingRecipient>), &payment)?;
+        let sol_before = ctx.accounts.sol_vault.lamports();
+        let tokens_before = ctx.accounts.token_vault.amount;
+        let into = ctx.accounts.token_vault.key();
+        ring_call(&ctx.accounts.pool_program, ctx.remaining_accounts, &payment, Some(into))?;
+        require!(ctx.accounts.sol_vault.lamports() == sol_before, CurveError::BadPayment);
+        ctx.accounts.token_vault.reload()?;
+        let tokens = ctx.accounts.token_vault.amount.checked_sub(tokens_before).ok_or(CurveError::BadPayment)?;
+        require!(tokens > 0, CurveError::BadPayment);
+
+        // share is out of the whole supply, curve and pool tokens included, so the floor can always pay everyone
+        let supply = ctx.accounts.mint.supply;
+        let sol = math::hand_in(ctx.accounts.curve.tail.rewards.held, supply, tokens).map_err(math_error)?;
+        require!(relay_fee <= MAX_RELAY_FEE && relay_fee < sol, CurveError::BadRelayFee);
+        let out = sol - relay_fee;
+        require!(out >= min_sol_out, CurveError::Slippage);
+
+        let a = &ctx.accounts;
+        let mint = a.mint.key();
+        token::burn(
+            CpiContext::new_with_signer(
+                a.token_program.key(),
+                token::Burn { mint: a.mint.to_account_info(), from: a.token_vault.to_account_info(), authority: a.curve.to_account_info() },
+                &[&[CURVE_SEED, mint.as_ref(), &[a.curve.bump]]],
+            ),
+            tokens,
+        )?;
+        let from = Source::Sol { vault: a.sol_vault.to_account_info(), system: a.system_program.to_account_info(), pool_sol: a.pool_sol.to_account_info() };
+        ring_deposit(&a.pool_program, &a.tree, &a.ring_config, from, out, &to, &[SOL_SEED, mint.as_ref(), &[a.curve.vault_bump]])?;
+        vault_pay(&a.system_program, &a.sol_vault, &a.relayer, &mint, a.curve.vault_bump, relay_fee)?;
+        ctx.accounts.token_vault.reload()?;
+        require!(
+            ctx.accounts.token_vault.amount == tokens_before && Some(ctx.accounts.sol_vault.lamports()) == sol_before.checked_sub(sol),
+            CurveError::BadPayment
+        );
+
+        let now = Clock::get()?.unix_timestamp;
+        let rewards = &mut ctx.accounts.curve.tail.rewards;
+        rewards.held = rewards.held.checked_sub(sol).ok_or(CurveError::Overflow)?;
+        rewards.paid = rewards.paid.saturating_add(out);
+        rewards.claims = rewards.claims.saturating_add(1);
+        let floor = rewards.held;
+        emit!(HandedIn { mint, tokens, sol: out, fee: relay_fee, floor, supply: supply - tokens, time: now });
+        Ok(())
+    }
+
+    /// SOL out of the ring to `to`. `payment` withdraws into `to`'s exit vault, so the proof itself names the wallet.
+    /// Relayer gets `relay_fee`, `to` the rest. Top level only (no cpi), so a member finds it in the program's own ixs.
+    pub fn exit<'info>(ctx: Context<'info, ExitRing<'info>>, relay_fee: u64, payment: Vec<u8>) -> Result<()> {
+        require!(get_stack_height() == TRANSACTION_LEVEL_STACK_HEIGHT, CurveError::CalledByProgram);
+        require!(payment.first() == Some(&RING_TRANSACT), CurveError::BadPayment);
+        let before = ctx.accounts.exit_vault.lamports();
+        ring_call(&ctx.accounts.pool_program, ctx.remaining_accounts, &payment, None)?;
+        let landed = ctx.accounts.exit_vault.lamports().checked_sub(before).ok_or(CurveError::BadPayment)?;
+        require!(landed > 0, CurveError::BadPayment);
+        require!(relay_fee <= MAX_RELAY_FEE && relay_fee < landed, CurveError::BadRelayFee);
+        // msg!("exit landed {} fee {}", landed, relay_fee);
+        let a = &ctx.accounts;
+        let to_key = a.to.key().clone();
+        let bump = [ctx.bumps.exit_vault];
+        let seeds: &[&[&[u8]]] = &[&[EXIT_SEED, to_key.as_ref(), &bump]];
+        for (dest, amount) in [(a.relayer.to_account_info(), relay_fee), (a.to.to_account_info(), landed - relay_fee)] {
+            if amount > 0 {
+                system_program::transfer(
+                    CpiContext::new_with_signer(a.system_program.key(), system_program::Transfer { from: a.exit_vault.to_account_info(), to: dest }, seeds),
+                    amount,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Anyone can send it. Buys and burns a bonded coin from its own pool with reserve SOL no sale could take out, as
+    /// much as the pace has reached since bonding. The last one moves whats left of that SOL to the platform fees.
+    pub fn boost(ctx: Context<BoostPool>) -> Result<()> {
+        let now = Clock::get()?.unix_timestamp;
+        let a = &ctx.accounts;
+        let mut r = a.curve.reserves();
+        let elasped = now.saturating_sub(a.curve.bonded_at).max(0) as u64;
+        let b = math::boost(&r, a.mint.supply, elasped).map_err(math_error)?.ok_or(CurveError::NothingToBoost)?;
+        r.apply_boost(&b).map_err(math_error)?;
+        let mint_key = a.mint.key();
+        token::burn(
+            CpiContext::new_with_signer(
+                a.token_program.key(),
+                token::Burn { mint: a.mint.to_account_info(), from: a.token_vault.to_account_info(), authority: a.curve.to_account_info() },
+                &[&[CURVE_SEED, mint_key.as_ref(), &[a.curve.bump]]],
+            ),
+            b.burned,
+        )?;
+        let supply = a.mint.supply - b.burned;
+        let c = &mut ctx.accounts.curve;
+        c.store(&r);
+        c.fees_owed = c.fees_owed.checked_add(b.rest).ok_or(CurveError::Overflow)?;
+        emit!(BoostEvent {
+            mint: mint_key,
+            sol: b.sol,
+            burned: b.burned,
+            rest: b.rest,
+            base_sol: r.base_sol,
+            sol_reserve: r.sol_reserve,
+            pool_tokens: r.pool_tokens,
+            supply,
+            market_cap: r.market_cap(supply),
+            time: now,
+        });
+        Ok(())
+    }
+
+    /// Stake the tokens `payment` pulls out of the ring (only on coins that pay stakers). `key` owns the stake, `head`
+    /// is the hash of its payout record chain (see `link`). The holder pre-funds the stake pda with an exit, at least
+    /// rent + `relay_fee`, extra is refill float. All but the fee comes back on unstake.
+    /// Payment signs `key`, `head` and `relay_fee`.
+    pub fn stake<'info>(ctx: Context<'info, StakeRing<'info>>, key: Pubkey, head: [u8; 32], relay_fee: u64, payment: Vec<u8>) -> Result<()> {
+        require!(payment.first() == Some(&RING_TRANSACT), CurveError::BadPayment);
+        require!(ctx.accounts.curve.tail.rewards.kind == HOLDERS, CurveError::NotForHolders);
+        require!(relay_fee > 0 && relay_fee <= MAX_RELAY_FEE, CurveError::BadRelayFee);
+        // stake pda has to be pre-funded, else the relayer ends up paying the rent. init tops a short pda up to rent,
+        // so this only catches that because relay_fee > 0
+        let rent = Rent::get()?.minimum_balance(8 + Stake::INIT_SPACE);
+        let stake_info = ctx.accounts.stake.to_account_info();
+        require!(stake_info.lamports() >= rent + relay_fee, CurveError::Unfunded);
+        let mint = ctx.accounts.mint.key();
+        check_terms(STAKE_TERMS, (mint, relay_fee, key, head), &payment)?;
+        let tokens_before = ctx.accounts.token_vault.amount;
+        let into = ctx.accounts.token_vault.key();
+        ring_call(&ctx.accounts.pool_program, ctx.remaining_accounts, &payment, Some(into))?;
+        ctx.accounts.token_vault.reload()?;
+        let tokens = ctx.accounts.token_vault.amount.checked_sub(tokens_before).ok_or(CurveError::BadPayment)?;
+        require!(tokens >= MIN_STAKE, CurveError::TooSmall);
+        stake_info.sub_lamports(relay_fee)?;
+        ctx.accounts.relayer.add_lamports(relay_fee)?;
+
+        let now = Clock::get()?.unix_timestamp;
+        let rewards = &mut ctx.accounts.curve.tail.rewards;
+        let acc = rewards.advance(now)?;
+        rewards.staked = rewards.staked.checked_add(tokens).ok_or(CurveError::Overflow)?;
+        rewards.stakes = rewards.stakes.saturating_add(1);
+        let staked = rewards.staked;
+        ctx.accounts.stake.set_inner(Stake {
+            mint,
+            key,
+            tokens,
+            acc,
+            owed: 0,
+            fee_due: 0,
+            head,
+            payouts: 0,
+            paid: 0,
+            paid_window: 0,
+            created_at: now,
+            bump: ctx.bumps.stake,
+        });
+        emit!(StakeEvent { mint, key, tokens, staked, time: now });
+        Ok(())
+    }
+
+    /// Relayer only. Pays a stake's earnings into the ring for its next record, at most once per clock hour, minus
+    /// `relay_fee`, any `fee_due` and a small top up of the stake's refill float. `next` = hash of the records after
+    /// `record`, all zeros after the last.
+    pub fn payout<'info>(ctx: Context<'info, PayoutRing<'info>>, record: RingRecipient, next: [u8; 32], relay_fee: u64) -> Result<()> {
+        require!(relay_fee <= MAX_PAYOUT_FEE, CurveError::BadRelayFee);
+        require!(link(&record, &next)? == ctx.accounts.stake.head, CurveError::BadRecord);
+        let now = Clock::get()?.unix_timestamp;
+        let window = math::window_end(now);
+        require!(ctx.accounts.stake.paid_window < window, CurveError::PaidThisHour);
+        let acc = ctx.accounts.curve.tail.rewards.advance(now)?;
+        let stake = &mut ctx.accounts.stake;
+        stake.settle(acc)?;
+        let owed = stake.owed;
+        let costs = relay_fee.checked_add(stake.fee_due).ok_or(CurveError::Overflow)?;
+        require!(owed >= PAYOUT_MIN && owed > costs, CurveError::TooLittle);
+        let stake_info = stake.to_account_info();
+        // float top up: never more than one refill fee or half of whats left
+        let kept = REFILL_SOL.saturating_sub(spare(&stake_info)?).min(MAX_PAYOUT_FEE).min((owed - costs) / 2);
+        let amount = owed - costs - kept;
+        // msg!("payout {} kept {} costs {}", amount, kept, costs);
+        let a = &ctx.accounts;
+        let mint = a.curve.mint;
+        let from = Source::Sol { vault: a.sol_vault.to_account_info(), system: a.system_program.to_account_info(), pool_sol: a.pool_sol.to_account_info() };
+        ring_deposit(&a.pool_program, &a.tree, &a.ring_config, from, amount, &record, &[SOL_SEED, mint.as_ref(), &[a.curve.vault_bump]])?;
+        vault_pay(&a.system_program, &a.sol_vault, &a.relayer, &mint, a.curve.vault_bump, costs)?;
+        vault_pay(&a.system_program, &a.sol_vault, &stake_info, &mint, a.curve.vault_bump, kept)?;
+
+        let stake = &mut ctx.accounts.stake;
+        let index = stake.payouts;
+        stake.owed = 0;
+        stake.fee_due = 0;
+        stake.head = next;
+        stake.payouts = stake.payouts.saturating_add(1);
+        stake.paid = stake.paid.saturating_add(amount);
+        stake.paid_window = window;
+        let key = stake.key;
+        let rewards = &mut ctx.accounts.curve.tail.rewards;
+        rewards.held = rewards.held.checked_sub(owed).ok_or(CurveError::Overflow)?;
+        rewards.paid = rewards.paid.saturating_add(amount);
+        emit!(PayoutEvent { mint, key, index, amount, fee: costs, time: now });
+        Ok(())
+    }
+
+    /// New payout records for a stake from its next payout on, `head` = their hash (`link`). Stake key signs, the
+    /// config relayer sends it and takes `relay_fee` out of the float. Whatever the float can't cover goes on
+    /// `fee_due` untill the next payout, capped at one refill's fee.
+    pub fn refill(ctx: Context<Refill>, head: [u8; 32], relay_fee: u64) -> Result<()> {
+        require!(relay_fee <= MAX_PAYOUT_FEE, CurveError::BadRelayFee);
+        let stake_info = ctx.accounts.stake.to_account_info();
+        let paid = relay_fee.min(spare(&stake_info)?);
+        stake_info.sub_lamports(paid)?;
+        ctx.accounts.relayer.add_lamports(paid)?;
+        let stake = &mut ctx.accounts.stake;
+        if paid < relay_fee {
+            stake.fee_due = stake.fee_due.checked_add(relay_fee - paid).ok_or(CurveError::Overflow)?;
+            require!(stake.fee_due <= MAX_PAYOUT_FEE, CurveError::EarnFirst);
+        }
+        stake.head = head;
+        emit!(Refilled { mint: stake.mint, key: stake.key, fee: relay_fee });
+        Ok(())
+    }
+
+    /// Close a stake, its key signs. Tokens go back into the ring for `tokens_to`. Earnings + the stake's lamports,
+    /// minus `fee_due` (to the config relayer) and `relay_fee` (to whoever sends it), go in for `sol_to`.
+    /// `spl_bump` = bump of the pool's vault for this mint.
+    pub fn unstake<'info>(ctx: Context<'info, Unstake<'info>>, tokens_to: RingRecipient, sol_to: RingRecipient, spl_bump: u8, relay_fee: u64) -> Result<()> {
+        require!(relay_fee <= MAX_PAYOUT_FEE, CurveError::BadRelayFee);
+        let now = Clock::get()?.unix_timestamp;
+        let acc = ctx.accounts.curve.tail.rewards.advance(now)?;
+        let stake = &mut ctx.accounts.stake;
+        stake.settle(acc)?;
+        let (key, tokens, owed, due, bump) = (stake.key, stake.tokens, stake.owed, stake.fee_due, stake.bump);
+        let fees = due.checked_add(relay_fee).ok_or(CurveError::Overflow)?;
+        let stake_info = stake.to_account_info();
+        let lamports = stake_info.lamports();
+        let out = owed.checked_add(lamports).and_then(|s| s.checked_sub(fees)).ok_or(CurveError::BadRelayFee)?;
+
+        // stake lamports (rent too) go to the SOL vault and back out with the earnings. Has to be a real transfer,
+        // the pool cpis bellow would see a direct lamport edit half done
+        let a = &ctx.accounts;
+        let mint = a.mint.key();
+        stake_info.resize(0)?;
+        stake_info.assign(&system_program::ID);
+        system_program::transfer(
+            CpiContext::new_with_signer(
+                a.system_program.key(),
+                system_program::Transfer { from: stake_info, to: a.sol_vault.to_account_info() },
+                &[&[STAKE_SEED, mint.as_ref(), key.as_ref(), &[bump]]],
+            ),
+            lamports,
+        )?;
+        let tokens_before = a.token_vault.amount;
+        let from = Source::Tokens {
+            bump: spl_bump,
+            curve: a.curve.to_account_info(),
+            token_program: a.token_program.to_account_info(),
+            mint: a.mint.to_account_info(),
+            vault: a.token_vault.to_account_info(),
+            pool_tokens: a.pool_tokens.to_account_info(),
+        };
+        ring_deposit(&a.pool_program, &a.tree, &a.ring_config, from, tokens, &tokens_to, &[CURVE_SEED, mint.as_ref(), &[a.curve.bump]])?;
+        if out > 0 {
+            let from = Source::Sol { vault: a.sol_vault.to_account_info(), system: a.system_program.to_account_info(), pool_sol: a.pool_sol.to_account_info() };
+            ring_deposit(&a.pool_program, &a.tree, &a.ring_config, from, out, &sol_to, &[SOL_SEED, mint.as_ref(), &[a.curve.vault_bump]])?;
+        }
+        vault_pay(&a.system_program, &a.sol_vault, &a.due_to, &mint, a.curve.vault_bump, due)?;
+        vault_pay(&a.system_program, &a.sol_vault, &a.relayer, &mint, a.curve.vault_bump, relay_fee)?;
+        ctx.accounts.token_vault.reload()?;
+        require!(Some(ctx.accounts.token_vault.amount) == tokens_before.checked_sub(tokens), CurveError::BadPayment);
+
+        let rewards = &mut ctx.accounts.curve.tail.rewards;
+        rewards.staked = rewards.staked.checked_sub(tokens).ok_or(CurveError::Overflow)?;
+        rewards.stakes = rewards.stakes.saturating_sub(1);
+        rewards.held = rewards.held.checked_sub(owed).ok_or(CurveError::Overflow)?;
+        rewards.paid = rewards.paid.saturating_add(owed.saturating_sub(fees));
+        let staked = rewards.staked;
+        emit!(UnstakeEvent { mint, key, tokens, amount: out, fee: fees, staked, time: now });
+        Ok(())
+    }
+
+    /// Creator rewards into the ring for `to`, minus `relay_fee` for whoever sends it. The coin's creator key signs.
+    pub fn claim_creator<'info>(ctx: Context<'info, CreatorClaim<'info>>, to: RingRecipient, relay_fee: u64) -> Result<()> {
+        let held = ctx.accounts.curve.tail.rewards.held;
+        require!(held > 0, CurveError::NothingOwed);
+        require!(relay_fee <= MAX_RELAY_FEE && relay_fee < held, CurveError::BadRelayFee);
+        let amount = held - relay_fee;
+        let now = Clock::get()?.unix_timestamp;
+
+        let a = &ctx.accounts;
+        let mint = a.curve.mint;
+        let from = Source::Sol { vault: a.sol_vault.to_account_info(), system: a.system_program.to_account_info(), pool_sol: a.pool_sol.to_account_info() };
+        ring_deposit(&a.pool_program, &a.tree, &a.ring_config, from, amount, &to, &[SOL_SEED, mint.as_ref(), &[a.curve.vault_bump]])?;
+        vault_pay(&a.system_program, &a.sol_vault, &a.relayer, &mint, a.curve.vault_bump, relay_fee)?;
+
+        let rewards = &mut ctx.accounts.curve.tail.rewards;
+        let index = rewards.claims;
+        rewards.held = 0;
+        rewards.claims = rewards.claims.saturating_add(1);
+        rewards.paid = rewards.paid.saturating_add(amount);
+        emit!(CreatorClaimed { mint, index, amount, fee: relay_fee, time: now });
+        Ok(())
+    }
+
+    /// Upgrade authority only. Sends the curve's unclaimed platform fees to `to`, any address.
+    pub fn claim_fees(ctx: Context<ClaimFees>) -> Result<()> {
+        let amount = ctx.accounts.curve.fees_owed;
+        require!(amount > 0, CurveError::NothingOwed);
+        let a = &ctx.accounts;
+        let mint_key = a.curve.mint.clone();
+        let vault_bump = [a.curve.vault_bump];
+        let vault_seeds: &[&[&[u8]]] = &[&[SOL_SEED, mint_key.as_ref(), &vault_bump]];
+        system_program::transfer(
+            CpiContext::new_with_signer(
+                a.system_program.key(),
+                system_program::Transfer { from: a.sol_vault.to_account_info(), to: a.to.to_account_info() },
+                vault_seeds,
+            ),
+            amount,
+        )?;
+        ctx.accounts.curve.fees_owed = 0;
+        emit!(FeesClaimed { mint: mint_key, amount, to: ctx.accounts.to.key() });
+        Ok(())
+    }
+
+    /// Devnet builds, upgrade authority only. Ends a coin for good: burns its token account's tokens, all lamports of
+    /// curve, SOL vault and token account go to `to`. Mint + metadata stay. Refused while anything is staked.
+    #[cfg(feature = "devnet")]
+    pub fn close_curve(ctx: Context<CloseCurve>) -> Result<()> {
+        let stakes = Curve::try_deserialize(&mut &ctx.accounts.curve.try_borrow_data()?[..]).map_or(0, |c| c.tail.rewards.stakes);
+        require!(stakes == 0, CurveError::StakesOpen);
+        let a = &ctx.accounts;
+        let mint_key = a.mint.key();
+        let curve_bump = [ctx.bumps.curve];
+        let curve_seeds: &[&[&[u8]]] = &[&[CURVE_SEED, mint_key.as_ref(), &curve_bump]];
+        let before = a.to.lamports();
+        let tokens = a.token_vault.amount;
+        if tokens > 0 {
+            token::burn(
+                CpiContext::new_with_signer(
+                    a.token_program.key(),
+                    token::Burn { mint: a.mint.to_account_info(), from: a.token_vault.to_account_info(), authority: a.curve.to_account_info() },
+                    curve_seeds,
+                ),
+                tokens,
+            )?;
+        }
+        token::close_account(CpiContext::new_with_signer(
+            a.token_program.key(),
+            token::CloseAccount { account: a.token_vault.to_account_info(), destination: a.to.to_account_info(), authority: a.curve.to_account_info() },
+            curve_seeds,
+        ))?;
+        let held = a.sol_vault.lamports();
+        if held > 0 {
+            let vault_bump = [ctx.bumps.sol_vault];
+            system_program::transfer(
+                CpiContext::new_with_signer(
+                    a.system_program.key(),
+                    system_program::Transfer { from: a.sol_vault.to_account_info(), to: a.to.to_account_info() },
+                    &[&[SOL_SEED, mint_key.as_ref(), &vault_bump]],
+                ),
+                held,
+            )?;
+        }
+        let curve = a.curve.to_account_info();
+        let to = a.to.to_account_info();
+        let paid = to.lamports().checked_add(curve.lamports()).ok_or(CurveError::Overflow)?;
+        **to.try_borrow_mut_lamports()? = paid;
+        **curve.try_borrow_mut_lamports()? = 0;
+        curve.resize(0)?;
+        curve.assign(&system_program::ID);
+        emit!(CurveClosed { mint: mint_key, sol: paid - before, tokens });
+        Ok(())
+    }
+}
+
+/// Coin setup behind both creates. `first_buy` = lamports of the creator's first buy (0 for a plain create), the
+/// vault keeps them on top of its rent.
+#[allow(clippy::too_many_arguments)]
+fn make_coin<'info>(
+    a: &mut Create<'info>,
+    bumps: &CreateBumps,
+    payment_accounts: &[AccountInfo<'info>],
+    name: String,
+    symbol: String,
+    uri: String,
+    payment: &[u8],
+    launch: Launch,
+    first_buy: u64,
+) -> Result<()> {
+    require!(!name.is_empty() && name.len() <= NAME_MAX, CurveError::BadName);
+    require!(!symbol.is_empty() && symbol.len() <= SYMBOL_MAX, CurveError::BadSymbol);
+    require!(uri.len() <= URI_MAX, CurveError::BadUri);
+    let (opening, payee, fee_bps) = (launch.opening, launch.payee, launch.fee_bps());
+    require!(opening.allowed(fee_bps), CurveError::BadOpening);
+    // the extra goes to the payee, w/o one it'd just be more platform fee
+    require!(opening == Opening::default() || payee.kind != NO_REWARDS, CurveError::OpeningNeedsPayee);
+    require!(payee.kind != CREATOR || payee.key != Pubkey::default(), CurveError::BadPayee);
+    require!(payment.first() == Some(&RING_TRANSACT), CurveError::BadPayment);
+    let mint_key = a.mint.key();
+
+    let before = a.sol_vault.lamports();
+    ring_call(&a.pool_program, payment_accounts, payment, None)?;
+    let landed = a.sol_vault.lamports().checked_sub(before).ok_or(CurveError::BadPayment)?;
+    // whatever the vault is short of rent, plus the first buy
+    let vault_keeps = Rent::get()?.minimum_balance(0).saturating_sub(before).checked_add(first_buy).ok_or(CurveError::Overflow)?;
+    require!(landed > 0 && landed >= vault_keeps, CurveError::BadPayment);
+    if landed > vault_keeps {
+        let vault_bump = [bumps.sol_vault];
+        system_program::transfer(
+            CpiContext::new_with_signer(
+                a.system_program.key(),
+                system_program::Transfer { from: a.sol_vault.to_account_info(), to: a.relayer.to_account_info() },
+                &[&[SOL_SEED, mint_key.as_ref(), &vault_bump]],
+            ),
+            landed - vault_keeps,
+        )?;
+    }
+    token::mint_to(
+        CpiContext::new(
+            a.token_program.key(),
+            MintTo { mint: a.mint.to_account_info(), to: a.token_vault.to_account_info(), authority: a.relayer.to_account_info() },
+        ),
+        math::TOTAL_SUPPLY,
+    )?;
+    create_metadata(a, &name, &symbol, &uri)?;
+    token::set_authority(
+        CpiContext::new(
+            a.token_program.key(),
+            SetAuthority { current_authority: a.relayer.to_account_info(), account_or_mint: a.mint.to_account_info() },
+        ),
+        AuthorityType::MintTokens,
+        None,
+    )?;
+
+    let now = Clock::get()?.unix_timestamp;
+    let start = math::Reserves::start();
+    let c = &mut a.curve;
+    c.mint = mint_key;
+    c.base_sol = start.base_sol;
+    c.tokens_end = start.tokens_end;
+    c.curve_tokens = start.curve_tokens;
+    c.sol_reserve = 0;
+    c.tokens_for_sale = start.tokens_for_sale;
+    c.pool_tokens = 0;
+    c.bonded = false;
+    c.fee_bps = fee_bps;
+    c.fees_owed = 0;
+    c.created_at = now;
+    c.bonded_at = 0;
+    c.trades = 0;
+    c.bump = bumps.curve;
+    c.vault_bump = bumps.sol_vault;
+    c.tail = Tail { opening, rewards: Rewards::new(payee, now) };
+    emit!(CurveCreated { mint: mint_key, name, symbol, uri, fee_bps, time: now, market_cap: start.market_cap(math::TOTAL_SUPPLY) });
+    if opening != Opening::default() {
+        emit!(OpeningSet { mint: mint_key, fee_bps: opening.fee_bps, seconds: opening.seconds });
+    }
+    if payee.kind != NO_REWARDS {
+        emit!(RewardsSet { mint: mint_key, kind: payee.kind, key: payee.key });
+    }
+    Ok(())
+}
+
+/// Opens the pool's SPL interface for a new mint (registry entry + vault), relayer pays.
+fn open_pool_vault(a: &CreateAndBuy) -> Result<()> {
+    let c = &a.create;
+    let ix = Instruction {
+        program_id: POOL_PROGRAM,
+        accounts: vec![
+            AccountMeta::new(c.relayer.key(), true),
+            AccountMeta::new_readonly(a.protocol_config.key(), false),
+            AccountMeta::new(a.asset_counter.key(), false),
+            AccountMeta::new(a.registry.key(), false),
+            AccountMeta::new_readonly(c.mint.key(), false),
+            AccountMeta::new(a.pool_tokens.key(), false),
+            AccountMeta::new_readonly(c.system_program.key(), false),
+            AccountMeta::new_readonly(c.token_program.key(), false),
+        ],
+        data: vec![CREATE_SPL_INTERFACE],
+    };
+    invoke(
+        &ix,
+        &[
+            c.relayer.to_account_info(),
+            a.protocol_config.to_account_info(),
+            a.asset_counter.to_account_info(),
+            a.registry.to_account_info(),
+            c.mint.to_account_info(),
+            a.pool_tokens.to_account_info(),
+            c.system_program.to_account_info(),
+            c.token_program.to_account_info(),
+            c.pool_program.to_account_info(),
+        ],
+    )?;
+    Ok(())
+}
+
+/// The payment's `ring_data_hash` has to be sha256(side tag || borsh(terms)). The spender's proof signs that hash,
+/// so the relayer can't touch any of the terms (recipents, relay fee, first buy size, keys).
+fn check_terms(side: &[u8], terms: impl AnchorSerialize, payment: &[u8]) -> Result<()> {
+    let mut data = side.to_vec();
+    terms.serialize(&mut data)?;
+    let signed = transfer_head(&mut Reader { data: payment, at: 1 })?;
+    require!(signed == Some(hash(&data).as_ref()), CurveError::TermsNotSigned);
+    Ok(())
+}
+
+/// Payout record chain, each link is sha256(PAYOUT_LINK || borsh(record) || next), `next` all zeros after the last.
+/// A payout reveals one record + the next hash, so only records chained at stake/refill time can get paid.
+pub fn link(record: &RingRecipient, next: &[u8; 32]) -> Result<[u8; 32]> {
+    let mut data = PAYOUT_LINK.to_vec();
+    record.serialize(&mut data)?;
+    data.extend_from_slice(next);
+    Ok(hash(&data).to_bytes())
+}
+
+/// Lamports above rent, i.e. the refill float.
+fn spare(stake: &AccountInfo) -> Result<u64> {
+    Ok(stake.lamports().saturating_sub(Rent::get()?.minimum_balance(stake.data_len())))
+}
+
+fn vault_pay<'info>(system: &AccountInfo<'info>, vault: &AccountInfo<'info>, to: &AccountInfo<'info>, mint: &Pubkey, bump: u8, amount: u64) -> Result<()> {
+    if amount == 0 {
+        return Ok(());
+    }
+    system_program::transfer(
+        CpiContext::new_with_signer(*system.key, system_program::Transfer { from: vault.clone(), to: to.clone() }, &[&[SOL_SEED, mint.as_ref(), &[bump]]]),
+        amount,
+    )
+}
+
+/// Raw Metaplex CreateMetadataAccountV3 (tag 33): no creators/collection/uses, immutable. Relayer signs as mint
+/// authority (still is at this point) and pays. Curve is named update authority, never used since it's immutable.
+fn create_metadata(a: &Create, name: &str, symbol: &str, uri: &str) -> Result<()> {
+    let mut data = Vec::with_capacity(20 + name.len() + symbol.len() + uri.len());
+    data.push(33);
+    for s in [name, symbol, uri] {
+        data.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        data.extend_from_slice(s.as_bytes());
+    }
+    // seller fee 0, then creators/collection/uses None, is_mutable false, collection_details None
+    data.extend_from_slice(&0u16.to_le_bytes());
+    data.extend_from_slice(&[0, 0, 0, 0, 0]);
+    let ix = Instruction {
+        program_id: METADATA_PROGRAM,
+        accounts: vec![
+            AccountMeta::new(a.metadata.key(), false),
+            AccountMeta::new_readonly(a.mint.key(), false),
+            AccountMeta::new_readonly(a.relayer.key(), true),
+            AccountMeta::new(a.relayer.key(), true),
+            AccountMeta::new_readonly(a.curve.key(), false),
+            AccountMeta::new_readonly(a.system_program.key(), false),
+            AccountMeta::new_readonly(a.rent.key(), false),
+        ],
+        data,
+    };
+    invoke(
+        &ix,
+        &[
+            a.metadata.to_account_info(),
+            a.mint.to_account_info(),
+            a.relayer.to_account_info(),
+            a.curve.to_account_info(),
+            a.system_program.to_account_info(),
+            a.rent.to_account_info(),
+            a.token_metadata_program.to_account_info(),
+        ],
+    )?;
+    Ok(())
+}
+
+/// CPIs a ring transfer (`data`, `accounts` in pool order) signed by the ring config. The config may only sit in its
+/// own slot so it never doubles as depositor or token authority, and nothing else of ours signs. Afterwards no token
+/// acct may hold more than before except `into`: a transfer can carry public deposits and withdrawals, none of them
+/// may move tokens in or out of the ring. Notes outside the ring are refused too, they could leave via the pool's ixs.
+fn ring_call<'info>(pool: &AccountInfo<'info>, accounts: &[AccountInfo<'info>], data: &[u8], into: Option<Pubkey>) -> Result<()> {
+    const SLOT: usize = 4;
+    require!(data.first() == Some(&RING_TRANSACT), CurveError::BadRingCall);
+    notes_stay_in_ring(data)?;
+    require!(accounts.iter().enumerate().all(|(i, a)| (*a.key == RING_CONFIG) == (i == SLOT)), CurveError::BadRingCall);
+    let ix = Instruction {
+        program_id: POOL_PROGRAM,
+        accounts: accounts
+            .iter()
+            .enumerate()
+            .map(|(i, a)| AccountMeta { pubkey: *a.key, is_signer: a.is_signer || i == SLOT, is_writable: a.is_writable })
+            .collect(),
+        data: data.to_vec(),
+    };
+    let before: Vec<u64> = accounts.iter().map(|a| token_amount(a).unwrap_or(0)).collect();
+    let mut infos = accounts.to_vec();
+    infos.push(pool.clone());
+    invoke_signed(&ix, &infos, &[&[RING_AUTH_SEED, &[RING_AUTH_BUMP]]])?;
+    for (a, was) in accounts.iter().zip(before) {
+        require!(token_amount(a).unwrap_or(0) <= was || Some(*a.key) == into, CurveError::TokensStayInRing);
+    }
+    Ok(())
+}
+
+/// Parses a ring transfer (pool `TransactIxData` after the tag) up to its outputs and returns its `ring_data_hash`.
+/// The pool leaves that field's meaning to the ring and the spender's proof signs it.
+fn transfer_head<'a>(r: &mut Reader<'a>) -> Result<Option<&'a [u8]>> {
+    r.skip(8 + 33 + 16)?;
+    for _ in 0..r.byte()? {
+        match r.byte()? {
+            0 | 1 => r.skip(8)?,
+            2 | 3 => r.skip(9)?,
+            _ => return err!(CurveError::BadRingCall),
+        }
+    }
+    if r.option()? {
+        r.skip(32)?;
+    }
+    Ok(if r.option()? { Some(r.take(32)?) } else { None })
+}
+
+/// Refuses outputs with confidential-encrypted data (encrypted encoding, scheme 3). A real note outside any ring has
+/// to publish its owner and the pool only does that for those outputs, so every new note stays in our ring.
+fn notes_stay_in_ring(data: &[u8]) -> Result<()> {
+    let mut r = Reader { data, at: 1 };
+    transfer_head(&mut r)?;
+    for _ in 0..r.byte()? {
+        r.skip(32)?;
+        match r.byte()? {
+            0 => r.skip(32)?,
+            1 => r.skip(1)?,
+            _ => return err!(CurveError::BadRingCall),
+        }
+        if r.option()? {
+            let len = u16::from_le_bytes([r.byte()?, r.byte()?]) as usize;
+            let out = r.take(len)?;
+            let confidental = out.len() > 5
+                && out[0] == 1
+                && u32::from_le_bytes([out[1], out[2], out[3], out[4]]) as usize == out.len() - 5
+                && out[5] == 3;
+            require!(!confidental, CurveError::NoteOutsideRing);
+        }
+    }
+    Ok(())
+}
+
+struct Reader<'a> {
+    data: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        let end = self.at.checked_add(n).ok_or(CurveError::BadRingCall)?;
+        let s = self.data.get(self.at..end).ok_or(CurveError::BadRingCall)?;
+        self.at = end;
+        Ok(s)
+    }
+
+    fn skip(&mut self, n: usize) -> Result<()> {
+        self.take(n).map(|_| ())
+    }
+
+    fn byte(&mut self) -> Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn option(&mut self) -> Result<bool> {
+        match self.byte()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => err!(CurveError::BadRingCall),
+        }
+    }
+}
+
+/// Balance of a classic or t22 token account, None for anything else. Extended t22 accounts carry their type at
+/// byte 165 (2 = token account).
+fn token_amount(a: &AccountInfo) -> Option<u64> {
+    let t22 = *a.owner == TOKEN_2022;
+    if !t22 && *a.owner != token::ID {
+        return None;
+    }
+    let d = a.try_borrow_data().ok()?;
+    if d.len() != 165 && !(t22 && d.get(165) == Some(&2)) {
+        return None;
+    }
+    Some(u64::from_le_bytes(d.get(64..72)?.try_into().ok()?))
+}
+
+// TODO: a few handlers build these by hand, could share TradeRing's sol_from/tokens_from
+/// Where a ring deposit's funds come from: a curve's SOL vault or its token account (`bump` = the pool vault's).
+enum Source<'info> {
+    Sol {
+        vault: AccountInfo<'info>,
+        system: AccountInfo<'info>,
+        pool_sol: AccountInfo<'info>,
+    },
+    Tokens {
+        bump: u8,
+        curve: AccountInfo<'info>,
+        token_program: AccountInfo<'info>,
+        mint: AccountInfo<'info>,
+        vault: AccountInfo<'info>,
+        pool_tokens: AccountInfo<'info>,
+    },
+}
+
+/// Deposits `amount` into the ring for `to`. The source pda signs with `seeds`, the ring config with it's own.
+fn ring_deposit<'info>(
+    pool: &AccountInfo<'info>,
+    tree: &AccountInfo<'info>,
+    ring_config: &AccountInfo<'info>,
+    from: Source<'info>,
+    amount: u64,
+    to: &RingRecipient,
+    seeds: &[&[u8]],
+) -> Result<()> {
+    let chipertext_len = u16::try_from(to.ciphertext.len()).map_err(|_| CurveError::BadRecipient)?;
+    let mut data = Vec::with_capacity(190 + to.ciphertext.len());
+    data.extend_from_slice(&[RING_DEPOSIT, 1]);
+    match &from {
+        Source::Tokens { bump, .. } => data.extend_from_slice(&[1, *bump]),
+        Source::Sol { .. } => data.push(0),
+    }
+    data.extend_from_slice(&[1, 0]);
+    data.extend_from_slice(&to.view_tag);
+    data.extend_from_slice(&to.owner_utxo_hash);
+    data.extend_from_slice(&amount.to_le_bytes());
+    data.extend_from_slice(&to.ring_data_hash);
+    data.extend_from_slice(&to.tx_viewing_pk);
+    data.extend_from_slice(&to.salt);
+    data.extend_from_slice(&chipertext_len.to_le_bytes());
+    data.extend_from_slice(&to.ciphertext);
+    let ring = AccountMeta::new_readonly(RING_CONFIG, true);
+    let (accounts, infos) = match from {
+        Source::Tokens { curve, token_program, mint, vault, pool_tokens, .. } => (
+            vec![
+                AccountMeta::new(*tree.key, false),
+                AccountMeta::new_readonly(*curve.key, true),
+                ring,
+                AccountMeta::new_readonly(POOL_PROGRAM, false),
+                AccountMeta::new_readonly(*token_program.key, false),
+                AccountMeta::new_readonly(*mint.key, false),
+                AccountMeta::new(*vault.key, false),
+                AccountMeta::new(*pool_tokens.key, false),
+            ],
+            vec![tree.clone(), curve, ring_config.clone(), pool.clone(), token_program, mint, vault, pool_tokens],
+        ),
+        Source::Sol { vault, system, pool_sol } => (
+            vec![
+                AccountMeta::new(*tree.key, false),
+                AccountMeta::new(*vault.key, true),
+                ring,
+                AccountMeta::new_readonly(POOL_PROGRAM, false),
+                AccountMeta::new_readonly(*system.key, false),
+                AccountMeta::new(*pool_sol.key, false),
+            ],
+            vec![tree.clone(), vault, ring_config.clone(), pool.clone(), system, pool_sol],
+        ),
+    };
+    invoke_signed(&Instruction { program_id: POOL_PROGRAM, accounts, data }, &infos, &[seeds, &[RING_AUTH_SEED, &[RING_AUTH_BUMP]]])?;
+    Ok(())
+}
+
+
+fn math_error(e: MathError) -> Error {
+    match e {
+        MathError::Zero => CurveError::TooSmall.into(),
+        MathError::TooMany => CurveError::TooMany.into(),
+        MathError::Overflow => CurveError::Overflow.into(),
+    }
+}
+
+/// remaining_accounts: the creator's ring transfer, in pool order.
+#[derive(Accounts)]
+pub struct Create<'info> {
+    #[account(seeds = [CONFIG_SEED], bump = config.bump)]
+    pub config: Box<Account<'info, Config>>,
+    /// pays for the new accounts + tx, the payment pays it back
+    #[account(mut, address = config.relayer @ CurveError::NotRelayer)]
+    pub relayer: Signer<'info>,
+    /// relayer is mint authority just for the one mint_to, dropped in the same ix
+    #[account(init, payer = relayer, mint::decimals = math::DECIMALS, mint::authority = relayer, mint::token_program = token_program)]
+    pub mint: Box<Account<'info, Mint>>,
+    #[account(init, payer = relayer, space = 8 + Curve::INIT_SPACE, seeds = [CURVE_SEED, mint.key().as_ref()], bump)]
+    pub curve: Box<Account<'info, Curve>>,
+    #[account(mut, seeds = [SOL_SEED, mint.key().as_ref()], bump)]
+    pub sol_vault: SystemAccount<'info>,
+    #[account(init, payer = relayer, associated_token::mint = mint, associated_token::authority = curve, associated_token::token_program = token_program)]
+    pub token_vault: Box<Account<'info, TokenAccount>>,
+    /// CHECK: metadata pda (seeds checked), the metadata program creates it
+    #[account(mut, seeds = [METADATA_SEED, METADATA_PROGRAM.as_ref(), mint.key().as_ref()], bump, seeds::program = METADATA_PROGRAM)]
+    pub metadata: UncheckedAccount<'info>,
+    pub token_program: Program<'info, Token>,
+    pub associated_token_program: Program<'info, AssociatedToken>,
+    /// CHECK: address checked
+    #[account(address = METADATA_PROGRAM)]
+    pub token_metadata_program: UncheckedAccount<'info>,
+    pub system_program: Program<'info, System>,
+    pub rent: Sysvar<'info, Rent>,
+    /// CHECK: address checked
+    #[account(address = POOL_PROGRAM)]
+    pub pool_program: UncheckedAccount<'info>,
+}
+
+/// `create`'s accounts + the pool's for the new mint vault and the first buy's deposit. remaining_accounts: the
+/// creator's ring transfer, pool order.
+#[derive(Accounts)]
+pub struct CreateAndBuy<'info> {
+    pub create: Create<'info>,
+    /// CHECK: pool's protocol config, pool checks it
+    pub protocol_config: UncheckedAccount<'info>,
+    /// CHECK: pool's spl asset counter, pool checks it
+    #[account(mut)]
+    pub asset_counter: UncheckedAccount<'info>,
+    /// CHECK: pool registry entry for the mint, the pool creates it here
+    #[account(mut)]
+    pub registry: UncheckedAccount<'info>,
+    /// CHECK: pool vault for the mint, the pool creates it here
+    #[account(mut)]
+    pub pool_tokens: UncheckedAccount<'info>,
+    /// CHECK: deposit tree, pool checks it
+    #[account(mut)]
+    pub tree: UncheckedAccount<'info>,
+    /// CHECK: address checked
+    #[account(address = RING_CONFIG)]
+    pub ring_config: UncheckedAccount<'info>,
+}
+
+#[derive(Accounts)]
+pub struct SetRelayer<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    pub authority: Signer<'info>,
+    #[account(constraint = program.programdata_address()? == Some(program_data.key()))]
+    pub program: Program<'info, crate::program::RingsCurve>,
+    #[account(constraint = program_data.upgrade_authority_address == Some(authority.key()) @ CurveError::NotUpgradeAuthority)]
+    pub program_data: Account<'info, ProgramData>,
+    #[account(init_if_needed, payer = payer, space = 8 + Config::INIT_SPACE, seeds = [CONFIG_SEED], bump)]
+    pub config: Account<'info, Config>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct InitRing<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    pub authority: Signer<'info>,
+    #[account(constraint = program.programdata_address()? == Some(program_data.key()))]
+    pub program: Program<'info, crate::program::RingsCurve>,
+    #[account(constraint = program_data.upgrade_authority_address == Some(authority.key()) @ CurveError::NotUpgradeAuthority)]
+    pub program_data: Account<'info, ProgramData>,
+    /// CHECK: pool's protocol config, pool checks it
+    pub protocol_config: UncheckedAccount<'info>,
+    /// CHECK: address checked, the pool creates it and we sign as it
+    #[account(mut, address = RING_CONFIG)]
+    pub ring_config: UncheckedAccount<'info>,
+    /// CHECK: address checked
+    #[account(address = POOL_PROGRAM)]
+    pub pool_program: UncheckedAccount<'info>,
+    pub system_program: Program<'info, System>,
+}
+
+/// remaining_accounts: the trader's ring transfer, pool order.
+#[derive(Accounts)]
+pub struct TradeRing<'info> {
+    #[account(mut, seeds = [CURVE_SEED, mint.key().as_ref()], bump = curve.bump, has_one = mint)]
+    pub curve: Box<Account<'info, Curve>>,
+    pub mint: Box<Account<'info, Mint>>,
+    #[account(mut, seeds = [SOL_SEED, mint.key().as_ref()], bump = curve.vault_bump)]
+    pub sol_vault: SystemAccount<'info>,
+    #[account(mut, associated_token::mint = mint, associated_token::authority = curve, associated_token::token_program = token_program)]
+    pub token_vault: Box<Account<'info, TokenAccount>>,
+    /// CHECK: deposit tree, pool checks it
+    #[account(mut)]
+    pub tree: UncheckedAccount<'info>,
+    /// CHECK: pool's SOL vault, pool checks it
+    #[account(mut)]
+    pub pool_sol: UncheckedAccount<'info>,
+    /// CHECK: pool's vault for this mint, pool checks it
+    #[account(mut)]
+    pub pool_tokens: UncheckedAccount<'info>,
+    /// CHECK: address checked
+    #[account(address = RING_CONFIG)]
+    pub ring_config: UncheckedAccount<'info>,
+    /// CHECK: address checked
+    #[account(address = POOL_PROGRAM)]
+    pub pool_program: UncheckedAccount<'info>,
+    pub token_program: Program<'info, Token>,
+    pub system_program: Program<'info, System>,
+    #[account(seeds = [CONFIG_SEED], bump = config.bump)]
+    pub config: Box<Account<'info, Config>>,
+    /// pays the tx, gets the relay fee
+    #[account(mut, address = config.relayer @ CurveError::NotRelayer)]
+    pub relayer: Signer<'info>,
+}
+
+impl<'info> TradeRing<'info> {
+    fn sol_from(&self) -> Source<'info> {
+        Source::Sol { vault: self.sol_vault.to_account_info(), system: self.system_program.to_account_info(), pool_sol: self.pool_sol.to_account_info() }
+    }
+
+    fn tokens_from(&self, bump: u8) -> Source<'info> {
+        Source::Tokens {
+            bump,
+            curve: self.curve.to_account_info(),
+            token_program: self.token_program.to_account_info(),
+            mint: self.mint.to_account_info(),
+            vault: self.token_vault.to_account_info(),
+            pool_tokens: self.pool_tokens.to_account_info(),
+        }
+    }
+
+    /// Ring deposit out of this curve, the vault pda signs for SOL and the curve for tokens.
+    fn deposit(&self, from: Source<'info>, amount: u64, to: &RingRecipient) -> Result<()> {
+        let mint = self.mint.key();
+        let (seed, bump) = match from {
+            Source::Sol { .. } => (SOL_SEED, [self.curve.vault_bump]),
+            Source::Tokens { .. } => (CURVE_SEED, [self.curve.bump]),
+        };
+        ring_deposit(&self.pool_program, &self.tree, &self.ring_config, from, amount, to, &[seed, mint.as_ref(), &bump])
+    }
+
+    fn pay_relayer(&self, amount: u64) -> Result<()> {
+        vault_pay(&self.system_program, &self.sol_vault, &self.relayer, &self.mint.key(), self.curve.vault_bump, amount)
+    }
+}
+
+/// TradeRing's accounts with the mint writable, it burns. remaining_accounts: the holder's ring transfer, pool order.
+#[derive(Accounts)]
+pub struct HandIn<'info> {
+    #[account(mut, seeds = [CURVE_SEED, mint.key().as_ref()], bump = curve.bump, has_one = mint)]
+    pub curve: Box<Account<'info, Curve>>,
+    #[account(mut)]
+    pub mint: Box<Account<'info, Mint>>,
+    #[account(mut, seeds = [SOL_SEED, mint.key().as_ref()], bump = curve.vault_bump)]
+    pub sol_vault: SystemAccount<'info>,
+    #[account(mut, associated_token::mint = mint, associated_token::authority = curve, associated_token::token_program = token_program)]
+    pub token_vault: Box<Account<'info, TokenAccount>>,
+    /// CHECK: deposit tree, pool checks it
+    #[account(mut)]
+    pub tree: UncheckedAccount<'info>,
+    /// CHECK: pool's SOL vault, pool checks it
+    #[account(mut)]
+    pub pool_sol: UncheckedAccount<'info>,
+    /// CHECK: pool's vault for this mint, pool checks it
+    #[account(mut)]
+    pub pool_tokens: UncheckedAccount<'info>,
+    /// CHECK: address checked
+    #[account(address = RING_CONFIG)]
+    pub ring_config: UncheckedAccount<'info>,
+    /// CHECK: address checked
+    #[account(address = POOL_PROGRAM)]
+    pub pool_program: UncheckedAccount<'info>,
+    pub token_program: Program<'info, Token>,
+    pub system_program: Program<'info, System>,
+    #[account(seeds = [CONFIG_SEED], bump = config.bump)]
+    pub config: Box<Account<'info, Config>>,
+    /// pays the tx, gets the relay fee
+    #[account(mut, address = config.relayer @ CurveError::NotRelayer)]
+    pub relayer: Signer<'info>,
+}
+
+/// remaining_accounts: `payment`'s accounts, pool order.
+#[derive(Accounts)]
+pub struct ExitRing<'info> {
+    /// any signer, pays the tx and gets the relay fee
+    #[account(mut)]
+    pub relayer: Signer<'info>,
+    /// CHECK: any wallet, the proof names its exit vault
+    #[account(mut)]
+    pub to: UncheckedAccount<'info>,
+    /// pass-through, whatever lands here gets paid out in the same ix
+    #[account(mut, seeds = [EXIT_SEED, to.key().as_ref()], bump)]
+    pub exit_vault: SystemAccount<'info>,
+    /// CHECK: address checked
+    #[account(address = POOL_PROGRAM)]
+    pub pool_program: UncheckedAccount<'info>,
+    pub system_program: Program<'info, System>,
+}
+
+/// No signer, the clock alone decides what a boost does.
+#[derive(Accounts)]
+pub struct BoostPool<'info> {
+    #[account(mut, seeds = [CURVE_SEED, mint.key().as_ref()], bump = curve.bump, has_one = mint)]
+    pub curve: Box<Account<'info, Curve>>,
+    #[account(mut)]
+    pub mint: Box<Account<'info, Mint>>,
+    #[account(mut, associated_token::mint = mint, associated_token::authority = curve, associated_token::token_program = token_program)]
+    pub token_vault: Box<Account<'info, TokenAccount>>,
+    pub token_program: Program<'info, Token>,
+}
+
+/// remaining_accounts: the holder's ring transfer, pool order.
+#[derive(Accounts)]
+#[instruction(key: Pubkey)]
+pub struct StakeRing<'info> {
+    #[account(mut, seeds = [CURVE_SEED, mint.key().as_ref()], bump = curve.bump, has_one = mint)]
+    pub curve: Box<Account<'info, Curve>>,
+    pub mint: Box<Account<'info, Mint>>,
+    #[account(mut, associated_token::mint = mint, associated_token::authority = curve, associated_token::token_program = token_program)]
+    pub token_vault: Box<Account<'info, TokenAccount>>,
+    /// already funded by the holder through an exit, that covers the rent
+    #[account(init, payer = relayer, space = 8 + Stake::INIT_SPACE, seeds = [STAKE_SEED, mint.key().as_ref(), key.as_ref()], bump)]
+    pub stake: Box<Account<'info, Stake>>,
+    /// CHECK: address checked
+    #[account(address = POOL_PROGRAM)]
+    pub pool_program: UncheckedAccount<'info>,
+    pub token_program: Program<'info, Token>,
+    pub system_program: Program<'info, System>,
+    #[account(seeds = [CONFIG_SEED], bump = config.bump)]
+    pub config: Box<Account<'info, Config>>,
+    /// pays the tx, gets the relay fee
+    #[account(mut, address = config.relayer @ CurveError::NotRelayer)]
+    pub relayer: Signer<'info>,
+}
+
+#[derive(Accounts)]
+pub struct PayoutRing<'info> {
+    #[account(mut, seeds = [CURVE_SEED, curve.mint.as_ref()], bump = curve.bump)]
+    pub curve: Box<Account<'info, Curve>>,
+    #[account(mut, seeds = [SOL_SEED, curve.mint.as_ref()], bump = curve.vault_bump)]
+    pub sol_vault: SystemAccount<'info>,
+    #[account(mut, seeds = [STAKE_SEED, curve.mint.as_ref(), stake.key.as_ref()], bump = stake.bump)]
+    pub stake: Box<Account<'info, Stake>>,
+    /// CHECK: deposit tree, pool checks it
+    #[account(mut)]
+    pub tree: UncheckedAccount<'info>,
+    /// CHECK: pool's SOL vault, pool checks it
+    #[account(mut)]
+    pub pool_sol: UncheckedAccount<'info>,
+    /// CHECK: address checked
+    #[account(address = RING_CONFIG)]
+    pub ring_config: UncheckedAccount<'info>,
+    /// CHECK: address checked
+    #[account(address = POOL_PROGRAM)]
+    pub pool_program: UncheckedAccount<'info>,
+    pub system_program: Program<'info, System>,
+    #[account(seeds = [CONFIG_SEED], bump = config.bump)]
+    pub config: Box<Account<'info, Config>>,
+    /// pays the tx, gets `relay_fee` + any `fee_due`
+    #[account(mut, address = config.relayer @ CurveError::NotRelayer)]
+    pub relayer: Signer<'info>,
+}
+
+#[derive(Accounts)]
+pub struct Refill<'info> {
+    #[account(mut, seeds = [STAKE_SEED, stake.mint.as_ref(), key.key().as_ref()], bump = stake.bump)]
+    pub stake: Box<Account<'info, Stake>>,
+    /// the stake's key
+    pub key: Signer<'info>,
+    #[account(seeds = [CONFIG_SEED], bump = config.bump)]
+    pub config: Box<Account<'info, Config>>,
+    /// pays the tx, the stake's float pays it back
+    #[account(mut, address = config.relayer @ CurveError::NotRelayer)]
+    pub relayer: Signer<'info>,
+}
+
+#[derive(Accounts)]
+pub struct Unstake<'info> {
+    #[account(mut, seeds = [CURVE_SEED, mint.key().as_ref()], bump = curve.bump, has_one = mint)]
+    pub curve: Box<Account<'info, Curve>>,
+    pub mint: Box<Account<'info, Mint>>,
+    #[account(mut, seeds = [SOL_SEED, mint.key().as_ref()], bump = curve.vault_bump)]
+    pub sol_vault: SystemAccount<'info>,
+    #[account(mut, associated_token::mint = mint, associated_token::authority = curve, associated_token::token_program = token_program)]
+    pub token_vault: Box<Account<'info, TokenAccount>>,
+    #[account(mut, seeds = [STAKE_SEED, mint.key().as_ref(), key.key().as_ref()], bump = stake.bump)]
+    pub stake: Box<Account<'info, Stake>>,
+    /// the stake's key
+    pub key: Signer<'info>,
+    /// CHECK: deposit tree, pool checks it
+    #[account(mut)]
+    pub tree: UncheckedAccount<'info>,
+    /// CHECK: pool's SOL vault, pool checks it
+    #[account(mut)]
+    pub pool_sol: UncheckedAccount<'info>,
+    /// CHECK: pool's vault for this mint, pool checks it
+    #[account(mut)]
+    pub pool_tokens: UncheckedAccount<'info>,
+    /// CHECK: address checked
+    #[account(address = RING_CONFIG)]
+    pub ring_config: UncheckedAccount<'info>,
+    /// CHECK: address checked
+    #[account(address = POOL_PROGRAM)]
+    pub pool_program: UncheckedAccount<'info>,
+    pub token_program: Program<'info, Token>,
+    pub system_program: Program<'info, System>,
+    #[account(seeds = [CONFIG_SEED], bump = config.bump)]
+    pub config: Box<Account<'info, Config>>,
+    /// CHECK: has to be the config relayer, gets the stake's `fee_due` for the refills it sent
+    #[account(mut, address = config.relayer @ CurveError::NotRelayer)]
+    pub due_to: UncheckedAccount<'info>,
+    /// any relayer, pays the tx and gets `relay_fee`
+    #[account(mut)]
+    pub relayer: Signer<'info>,
+}
+
+#[derive(Accounts)]
+pub struct CreatorClaim<'info> {
+    #[account(
+        mut,
+        seeds = [CURVE_SEED, curve.mint.as_ref()],
+        bump = curve.bump,
+        constraint = curve.tail.rewards.kind == CREATOR && curve.tail.rewards.key == key.key() @ CurveError::NotCreator,
+    )]
+    pub curve: Box<Account<'info, Curve>>,
+    #[account(mut, seeds = [SOL_SEED, curve.mint.as_ref()], bump = curve.vault_bump)]
+    pub sol_vault: SystemAccount<'info>,
+    /// the coin's creator rewards key
+    pub key: Signer<'info>,
+    /// CHECK: deposit tree, pool checks it
+    #[account(mut)]
+    pub tree: UncheckedAccount<'info>,
+    /// CHECK: pool's SOL vault, pool checks it
+    #[account(mut)]
+    pub pool_sol: UncheckedAccount<'info>,
+    /// CHECK: address checked
+    #[account(address = RING_CONFIG)]
+    pub ring_config: UncheckedAccount<'info>,
+    /// CHECK: address checked
+    #[account(address = POOL_PROGRAM)]
+    pub pool_program: UncheckedAccount<'info>,
+    pub system_program: Program<'info, System>,
+    /// any relayer, pays the tx and gets `relay_fee`
+    #[account(mut)]
+    pub relayer: Signer<'info>,
+}
+
+#[derive(Accounts)]
+pub struct ClaimFees<'info> {
+    pub authority: Signer<'info>,
+    #[account(constraint = program.programdata_address()? == Some(program_data.key()))]
+    pub program: Program<'info, crate::program::RingsCurve>,
+    #[account(constraint = program_data.upgrade_authority_address == Some(authority.key()) @ CurveError::NotUpgradeAuthority)]
+    pub program_data: Account<'info, ProgramData>,
+    #[account(mut, seeds = [CURVE_SEED, curve.mint.as_ref()], bump = curve.bump)]
+    pub curve: Box<Account<'info, Curve>>,
+    #[account(mut, seeds = [SOL_SEED, curve.mint.as_ref()], bump = curve.vault_bump)]
+    pub sol_vault: SystemAccount<'info>,
+    /// CHECK: any address, authority's pick
+    #[account(mut)]
+    pub to: UncheckedAccount<'info>,
+    pub system_program: Program<'info, System>,
+}
+
+/// Curve is taken raw so curves in any old layout can be closed too.
+#[cfg(feature = "devnet")]
+#[derive(Accounts)]
+pub struct CloseCurve<'info> {
+    pub authority: Signer<'info>,
+    #[account(constraint = program.programdata_address()? == Some(program_data.key()))]
+    pub program: Program<'info, crate::program::RingsCurve>,
+    #[account(constraint = program_data.upgrade_authority_address == Some(authority.key()) @ CurveError::NotUpgradeAuthority)]
+    pub program_data: Account<'info, ProgramData>,
+    #[account(mut)]
+    pub mint: Box<Account<'info, Mint>>,
+    /// CHECK: seeds + owner checked, may be an old layout
+    #[account(mut, seeds = [CURVE_SEED, mint.key().as_ref()], bump, owner = crate::ID)]
+    pub curve: UncheckedAccount<'info>,
+    #[account(mut, seeds = [SOL_SEED, mint.key().as_ref()], bump)]
+    pub sol_vault: SystemAccount<'info>,
+    #[account(mut, associated_token::mint = mint, associated_token::authority = curve, associated_token::token_program = token_program)]
+    pub token_vault: Box<Account<'info, TokenAccount>>,
+    /// CHECK: any address except the accounts being closed
+    #[account(mut, constraint = ![curve.key(), sol_vault.key(), token_vault.key()].contains(&to.key()))]
+    pub to: UncheckedAccount<'info>,
+    pub token_program: Program<'info, Token>,
+    pub system_program: Program<'info, System>,
+}
+
+#[account]
+#[derive(InitSpace)]
+pub struct Config {
+    pub relayer: Pubkey,
+    pub bump: u8,
+}
+
+#[account]
+#[derive(InitSpace)]
+pub struct Curve {
+    pub mint: Pubkey,
+    /// virtual SOL on the curve. Once bonded it counts what the boost spent (plus its `rest` after the last one)
+    pub base_sol: u64,
+    pub tokens_end: u64,
+    pub curve_tokens: u64,
+    pub sol_reserve: u64,
+    pub tokens_for_sale: u64,
+    /// 0 before bonding
+    pub pool_tokens: u64,
+    pub bonded: bool,
+    pub fee_bps: u16,
+    pub fees_owed: u64,
+    pub created_at: i64,
+    pub bonded_at: i64,
+    pub trades: u64,
+    pub bump: u8,
+    pub vault_bump: u8,
+    /// variable length, legacy curves end before it or right after the opening (see `Tail`)
+    pub tail: Tail,
+}
+
+impl Curve {
+    /// Reserves as a trade at `now` sees them, opening fee applied while still on the curve.
+    pub fn trading(&self, now: i64) -> math::Reserves {
+        if self.bonded {
+            return self.reserves();
+        }
+        let age = now.saturating_sub(self.created_at).max(0) as u64;
+        let o = self.tail.opening;
+        math::Reserves { fee_bps: math::opening_fee(self.fee_bps, o.fee_bps, o.seconds, age), ..self.reserves() }
+    }
+
+    /// Reserves as stored, at the coin's base fee with no opening applied. Quote trades with `trading(now)`.
+    pub fn reserves(&self) -> math::Reserves {
+        // legacy devnet coins kept BASE_SOL in base_sol after bonding, their pool never counted it
+        let early = cfg!(feature = "devnet") && self.bonded && self.base_sol == math::BASE_SOL;
+        math::Reserves {
+            base_sol: if early { 0 } else { self.base_sol },
+            tokens_end: self.tokens_end,
+            curve_tokens: self.curve_tokens,
+            sol_reserve: self.sol_reserve,
+            tokens_for_sale: self.tokens_for_sale,
+            pool_tokens: self.pool_tokens,
+            bonded: self.bonded,
+            fee_bps: self.fee_bps,
+        }
+    }
+
+    /// Writes back what math's apply_* change. Not fee_bps: reserves from `trading` carry the opening fee, the coin
+    /// keeps its base one.
+    fn store(&mut self, r: &math::Reserves) {
+        self.base_sol = r.base_sol;
+        self.sol_reserve = r.sol_reserve;
+        self.tokens_for_sale = r.tokens_for_sale;
+        self.pool_tokens = r.pool_tokens;
+        self.bonded = r.bonded;
+    }
+    #[allow(clippy::too_many_arguments)]
+    /// Saves the reserves, splits the fee between rewards and platform, counts and emits the trade. The bonding one
+    /// also stamps bonded_at and emits BondedEvent.
+    fn record(&mut self, r: &math::Reserves, supply: u64, fee: u64, buy: bool, sol: u64, tokens: u64, relay_fee: u64, bonds: bool) -> Result<()> {
+        let in_pool = self.bonded;
+        self.store(r);
+        let now = Clock::get()?.unix_timestamp;
+        let reward = self.tail.rewards.collect(fee, r.fee_bps, now)?;
+        self.fees_owed = self.fees_owed.checked_add(fee - reward).ok_or(CurveError::Overflow)?;
+        self.trades = self.trades.saturating_add(1);
+        emit!(TradeEvent {
+            mint: self.mint,
+            buy,
+            pool: in_pool,
+            sol,
+            tokens,
+            fee,
+            relay_fee,
+            sol_reserve: r.sol_reserve,
+            tokens_for_sale: r.tokens_for_sale,
+            pool_tokens: r.pool_tokens,
+            market_cap: r.market_cap(supply),
+            time: now,
+            base_sol: r.base_sol,
+            reward,
+        });
+        if bonds == true {
+            self.bonded_at = now;
+            emit!(BondedEvent { mint: self.mint, sol_reserve: r.sol_reserve, pool_tokens: r.pool_tokens, time: now });
+        }
+        Ok(())
+    }
+}
+
+/// Stake pda at ["stake", mint, key]. `tokens` sit in the curve's token account and earn from `acc` on, `owed` is
+/// earned but not paid yet, `fee_due` = refill fees it couldn't cover. `head` = hash of its remaining payout records.
+/// Its lamports (rent + the refill float, which payouts top up to REFILL_SOL) are the holder's, back on unstake.
+#[account]
+#[derive(InitSpace)]
+pub struct Stake {
+    pub mint: Pubkey,
+    pub key: Pubkey,
+    pub tokens: u64,
+    pub acc: u128,
+    pub owed: u64,
+    pub fee_due: u64,
+    pub head: [u8; 32],
+    pub payouts: u32,
+    pub paid: u64,
+    /// end of the clock hour of the last payout
+    pub paid_window: i64,
+    pub created_at: i64,
+    pub bump: u8,
+}
+
+impl Stake {
+    fn settle(&mut self, acc: u128) -> Result<()> {
+        self.owed = self.owed.checked_add(math::earned(self.acc, acc, self.tokens)).ok_or(CurveError::Overflow)?;
+        self.acc = acc;
+        Ok(())
+    }
+}
+
+#[event]
+pub struct RelayerSet {
+    pub relayer: Pubkey,
+}
+
+#[event]
+pub struct CurveCreated {
+    pub mint: Pubkey,
+    pub name: String,
+    pub symbol: String,
+    pub uri: String,
+    pub fee_bps: u16,
+    pub time: i64,
+    /// starting mcap, lamports
+    pub market_cap: u64,
+}
+
+/// Emitted next to CurveCreated when the coin has an opening fee.
+#[event]
+pub struct OpeningSet {
+    pub mint: Pubkey,
+    pub fee_bps: u16,
+    pub seconds: u32,
+}
+
+/// Next to CurveCreated on coins with rewards. `key` is only set for CREATOR.
+#[event]
+pub struct RewardsSet {
+    pub mint: Pubkey,
+    pub kind: u8,
+    pub key: Pubkey,
+}
+
+/// `sol`: what the buyer paid incl. fee, or what the seller got after it. Buys pay the relay fee on top, sells pay
+/// it out of `sol`. `pool` = already bonded before this trade. `reward` = the part of `fee` that went to rewards.
+#[event]
+pub struct TradeEvent {
+    pub mint: Pubkey,
+    pub buy: bool,
+    pub pool: bool,
+    pub sol: u64,
+    pub tokens: u64,
+    pub fee: u64,
+    pub relay_fee: u64,
+    pub sol_reserve: u64,
+    pub tokens_for_sale: u64,
+    pub pool_tokens: u64,
+    pub market_cap: u64,
+    pub time: i64,
+    pub base_sol: u64,
+    pub reward: u64,
+}
+
+/// `staked` = coin's total staked after this one
+#[event]
+pub struct StakeEvent {
+    pub mint: Pubkey,
+    pub key: Pubkey,
+    pub tokens: u64,
+    pub staked: u64,
+    pub time: i64,
+}
+
+/// `amount` went into the ring for record `index`, `fee` to the relayer.
+#[event]
+pub struct PayoutEvent {
+    pub mint: Pubkey,
+    pub key: Pubkey,
+    pub index: u32,
+    pub amount: u64,
+    pub fee: u64,
+    pub time: i64,
+}
+
+#[event]
+pub struct Refilled {
+    pub mint: Pubkey,
+    pub key: Pubkey,
+    pub fee: u64,
+}
+
+/// `tokens` and `amount` lamports back into the ring, `fee` = fee_due + relay_fee.
+#[event]
+pub struct UnstakeEvent {
+    pub mint: Pubkey,
+    pub key: Pubkey,
+    pub tokens: u64,
+    pub amount: u64,
+    pub fee: u64,
+    pub staked: u64,
+    pub time: i64,
+}
+
+/// claim number `index`: `amount` into the ring, `fee` to the relayer
+#[event]
+pub struct CreatorClaimed {
+    pub mint: Pubkey,
+    pub index: u32,
+    pub amount: u64,
+    pub fee: u64,
+    pub time: i64,
+}
+
+/// `tokens` burned for `sol` into the ring, `fee` to the relayer. `floor` and `supply` are what's left after it.
+#[event]
+pub struct HandedIn {
+    pub mint: Pubkey,
+    pub tokens: u64,
+    pub sol: u64,
+    pub fee: u64,
+    pub floor: u64,
+    pub supply: u64,
+    pub time: i64,
+}
+
+/// `sol` spent buying `burned` tokens, `supply` is what's left. Only the last one moves `rest` to the platform fees.
+#[event]
+pub struct BoostEvent {
+    pub mint: Pubkey,
+    pub sol: u64,
+    pub burned: u64,
+    pub rest: u64,
+    pub base_sol: u64,
+    pub sol_reserve: u64,
+    pub pool_tokens: u64,
+    pub supply: u64,
+    pub market_cap: u64,
+    pub time: i64,
+}
+
+#[event]
+pub struct BondedEvent {
+    pub mint: Pubkey,
+    pub sol_reserve: u64,
+    pub pool_tokens: u64,
+    pub time: i64,
+}
+
+#[event]
+pub struct FeesClaimed {
+    pub mint: Pubkey,
+    pub amount: u64,
+    pub to: Pubkey,
+}
+
+/// `sol` = lamports paid out to `to`, `tokens` = burned.
+#[cfg(feature = "devnet")]
+#[event]
+pub struct CurveClosed {
+    pub mint: Pubkey,
+    pub sol: u64,
+    pub tokens: u64,
+}
+
+#[error_code]
+pub enum CurveError {
+    #[msg("Name must be 1 to 32 bytes")]
+    BadName,
+    #[msg("Symbol must be 1 to 10 bytes")]
+    BadSymbol,
+    #[msg("Link must be at most 200 bytes")]
+    BadUri,
+    #[msg("Less out than the minimum asked")]
+    Slippage,
+    #[msg("Too small to trade")]
+    TooSmall,
+    #[msg("More tokens than the curve has sold")]
+    TooMany,
+    #[msg("Arithmetic overflow")]
+    Overflow,
+    #[msg("Nothing to claim")]
+    NothingOwed,
+    #[msg("Only the program's upgrade authority can do this")]
+    NotUpgradeAuthority,
+    #[msg("The payment must be one ring transfer into this curve's vault")]
+    BadPayment,
+    #[msg("Only a ring transfer, with the ring config in its own slot")]
+    BadRingCall,
+    #[msg("This buy bonds the curve and has SOL left over: it needs a refund recipient")]
+    NoRefundRecipient,
+    #[msg("Recipient ciphertext too long")]
+    BadRecipient,
+    #[msg("The relay fee is over the cap or not below the amount")]
+    BadRelayFee,
+    #[msg("Only the relayer named in the config can send this")]
+    NotRelayer,
+    #[msg("Tokens can't leave the ring or come into it from a wallet")]
+    TokensStayInRing,
+    #[msg("A ring transfer can't make a note outside the ring")]
+    NoteOutsideRing,
+    #[msg("The payment doesn't sign where this trade pays out and its relay fee")]
+    TermsNotSigned,
+    #[msg("No boost is due")]
+    NothingToBoost,
+    #[msg("An opening fee must be over the coin's own fee and at most 99%, and take at most 24 hours to fall")]
+    BadOpening,
+    #[msg("A first buy can't fill the curve")]
+    FirstBuyFills,
+    #[msg("Rewards go to the holders or to a creator's key")]
+    BadPayee,
+    #[msg("This coin's rewards don't go to its holders")]
+    NotForHolders,
+    #[msg("Not the key this coin names for its creator's rewards")]
+    NotCreator,
+    #[msg("Not the stake's next payout record")]
+    BadRecord,
+    #[msg("This stake was paid this hour")]
+    PaidThisHour,
+    #[msg("Less earned than a payout sends")]
+    TooLittle,
+    #[msg("Tokens are staked on this coin")]
+    StakesOpen,
+    #[msg("A stake opens on its holder's SOL, sent to its address first")]
+    Unfunded,
+    #[msg("The stake has nothing left to pay a refill with: a payout comes first")]
+    EarnFirst,
+    #[msg("Another program can't send an exit")]
+    CalledByProgram,
+    #[msg("This coin has no floor")]
+    NoFloor,
+    #[msg("Only a coin with rewards or a floor can have an opening fee")]
+    OpeningNeedsPayee,
+}
