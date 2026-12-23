@@ -1,0 +1,19 @@
+[package]
+name = "caller"
+version = "0.1.0"
+description = "A program that calls another one, for rings_curve's LiteSVM tests only"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[features]
+no-entrypoint = []
+
+[dependencies]
+anchor-lang = "1.2.0"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }

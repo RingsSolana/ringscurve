@@ -1,5 +1,7 @@
 [workspace]
-members = ["programs/*"]
+# For rings_curve's LiteSVM tests only, never deployed: tests/mock_pool stands in for Helius's pool, tests/caller calls
+# another program.
+members = ["programs/*", "tests/mock_pool", "tests/caller"]
 resolver = "2"
 
 [workspace.package]
