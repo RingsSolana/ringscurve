@@ -1,0 +1,34 @@
+# rings_curve
+
+Solana program for Rings Curve. Every coin gets its own constant product bonding curve, from a 30 SOL to a 420 SOL
+market cap, and once the curve sells out the coin keeps trading as a pool on the same reserves.
+
+Trades only happen inside the program's ring in Helius's shielded pool. A relayer sends them for the trader, so the
+trader's wallet never shows up in a trade.
+
+Live on devnet as `BGKujTTHo42nrHgaU6hJ9X8Wuzy2rMNwaiQssfvqring`, built with the `devnet` feature (a hundredth of the
+SOL, so 0.3 to 4.2).
+
+- `programs/rings_curve/src/lib.rs` - accounts, instructions, events, errors
+- `programs/rings_curve/src/math.rs` - curve, pool and fee math
+- `programs/rings_curve/tests` - LiteSVM tests
+- `tests/` - stand-ins the tests load (the pool and a cpi caller), never deployed
+
+There's no IDL, `idl-build` doesn't compile. The launch args and the curve's tail are encoded by hand, see
+the codecs in lib.rs.
+
+## Build and test
+
+You need cargo-build-sbf from Solana 4.3.2, older ones dont have `--arch v3`.
+
+```sh
+cd programs/rings_curve
+cargo build-sbf --tools-version v1.54 --arch v3
+cargo build-sbf --tools-version v1.54 --arch v3 --features devnet --sbf-out-dir ../../target/deploy-devnet
+cd ../..
+for p in tests/*/; do (cd $p && cargo build-sbf --tools-version v1.54 --arch v3); done
+cargo test -p rings_curve
+cargo test -p rings_curve --features devnet
+```
+
+The tests won't load a .so that's older than its sources, so build again after changing anything.
