@@ -140,7 +140,7 @@ impl AnchorDeserialize for Opening {
     }
 }
 
-/// Where the 0.7% rewards (and an opening fee's extra) go. `key` is only used for CREATOR, it signs the claims. FLOOR
+/// Where the 0.7% rewards (plus an extra fee, and an opening fee's extra) go. `key` is only used for CREATOR, it signs the claims. FLOOR
 /// keeps them in the coin.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct Payee {
@@ -155,11 +155,13 @@ pub struct Payee {
 pub struct Launch {
     pub opening: Opening,
     pub payee: Payee,
+    /// on top of the 1.5%, all of it goes w/ the 0.7%. creator and floor coins only
+    pub extra_bps: u16,
 }
 
 impl From<Opening> for Launch {
     fn from(opening: Opening) -> Launch {
-        Launch { opening, payee: Payee::default() }
+        Launch { opening, ..Launch::default() }
     }
 }
 
@@ -168,8 +170,13 @@ impl Launch {
         if self.payee.kind == NO_REWARDS {
             math::FEE_BPS
         } else {
-            math::FEE_BPS + math::REWARDS_BPS
+            math::FEE_BPS + math::REWARDS_BPS + self.extra_bps
         }
+    }
+
+    /// whole percents upto EXTRA_MAX_BPS, to a creator key or a floor. holder coins never get one
+    fn extra_ok(&self) -> bool {
+        self.extra_bps == 0 || (self.extra_bps % 100 == 0 && self.extra_bps <= math::EXTRA_MAX_BPS && matches!(self.payee.kind, CREATOR | FLOOR))
     }
 
     /// Creator key, if any. The create payment has to sign it.
@@ -191,6 +198,9 @@ impl AnchorSerialize for Launch {
         if self.payee.kind == CREATOR {
             self.payee.key.serialize(w)?;
         }
+        if self.extra_bps != 0 {
+            w.write_all(&self.extra_bps.to_le_bytes())?;
+        }
         Ok(())
     }
 }
@@ -200,14 +210,21 @@ impl AnchorDeserialize for Launch {
         let opening = Opening::deserialize_reader(r)?;
         let mut kind = [0u8; 1];
         if r.read(&mut kind)? == 0 {
-            return Ok(Launch { opening, payee: Payee::default() });
+            return Ok(Launch { opening, ..Launch::default() });
         }
         let key = match kind[0] {
             HOLDERS | FLOOR => Pubkey::default(),
             CREATOR => Pubkey::deserialize_reader(r)?,
             _ => return Err(ErrorKind::InvalidData.into()),
         };
-        Ok(Launch { opening, payee: Payee { kind: kind[0], key } })
+        // extra fee last, 2 bytes or nothing
+        let mut extra = [0u8; 2];
+        let extra_bps = match r.read(&mut extra)? {
+            0 => 0,
+            2 => u16::from_le_bytes(extra),
+            _ => return Err(ErrorKind::InvalidData.into()),
+        };
+        Ok(Launch { opening, payee: Payee { kind: kind[0], key }, extra_bps })
     }
 }
 
@@ -893,6 +910,7 @@ fn make_coin<'info>(
     require!(!name.is_empty() && name.len() <= NAME_MAX, CurveError::BadName);
     require!(!symbol.is_empty() && symbol.len() <= SYMBOL_MAX, CurveError::BadSymbol);
     require!(uri.len() <= URI_MAX, CurveError::BadUri);
+    require!(launch.extra_ok(), CurveError::BadExtraFee);
     let (opening, payee, fee_bps) = (launch.opening, launch.payee, launch.fee_bps());
     require!(opening.allowed(fee_bps), CurveError::BadOpening);
     // the extra goes to the payee, w/o one it'd just be more platform fee
@@ -2020,4 +2038,6 @@ pub enum CurveError {
     NoFloor,
     #[msg("Only a coin with rewards or a floor can have an opening fee")]
     OpeningNeedsPayee,
+    #[msg("An extra fee is 1, 2 or 3% and only on a coin whose fees go to a creator or its floor")]
+    BadExtraFee,
 }

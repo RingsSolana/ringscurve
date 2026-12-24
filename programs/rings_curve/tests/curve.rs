@@ -7,7 +7,7 @@ use anchor_lang::{
     prelude::{AccountMeta, Pubkey},
     pubkey,
     solana_program::instruction::Instruction,
-    AccountDeserialize, AccountSerialize, AnchorSerialize, Discriminator, Event, InstructionData, Space, ToAccountMetas,
+    AccountDeserialize, AccountSerialize, AnchorDeserialize, AnchorSerialize, Discriminator, Event, InstructionData, Space, ToAccountMetas,
     __private::base64::{engine::general_purpose::STANDARD, Engine},
 };
 use anchor_spl::{
@@ -98,13 +98,16 @@ fn stake_of(mint: &Pubkey, key: &Pubkey) -> Pubkey {
     Pubkey::find_program_address(&[STAKE_SEED, mint.as_ref(), key.as_ref()], &rings_curve::ID).0
 }
 fn holders() -> Launch {
-    Launch { opening: Opening::default(), payee: Payee { kind: HOLDERS, key: Pubkey::default() } }
+    Launch { payee: Payee { kind: HOLDERS, key: Pubkey::default() }, ..Launch::default() }
 }
 fn creator(key: Pubkey) -> Launch {
-    Launch { opening: Opening::default(), payee: Payee { kind: CREATOR, key } }
+    Launch { payee: Payee { kind: CREATOR, key }, ..Launch::default() }
 }
 fn floor() -> Launch {
-    Launch { opening: Opening::default(), payee: Payee { kind: FLOOR, key: Pubkey::default() } }
+    Launch { payee: Payee { kind: FLOOR, key: Pubkey::default() }, ..Launch::default() }
+}
+fn extra(bps: u16, launch: Launch) -> Launch {
+    Launch { extra_bps: bps, ..launch }
 }
 /// floor per token went from `last` (floor, supply) to now without dropping, `last` moves on
 fn floor_held_up(e: &Env, last: &mut (u64, u64)) {
@@ -2340,6 +2343,90 @@ fn a_rewards_coins_opening_starts_over_its_fee_and_its_extra_goes_to_the_rewards
 }
 
 #[test]
+fn a_creator_or_floor_coin_adds_one_to_three_percent_and_all_of_it_goes_with_the_rewards() {
+    for (bps, launch) in [(100, creator(Pubkey::new_unique())), (200, floor()), (300, creator(Pubkey::new_unique())), (300, floor())] {
+        let launch = extra(bps, launch);
+        let fee_bps = REWARDS_FEE + bps;
+        let mut e = Env::new();
+        let (mint, m) = e.create_launch("Extra", "XTRA", "", launch);
+        e.mint = mint;
+        let c = e.curve();
+        assert_eq!((c.fee_bps, c.tail.rewards.kind, c.tail.rewards.key), (fee_bps, launch.payee.kind, launch.payee.key));
+        assert_eq!(e.svm.get_account(&curve_of(&mint)).unwrap().data.len(), 244);
+        assert_eq!(events(&m)[1], RewardsSet { mint, kind: launch.payee.kind, key: launch.payee.key }.data());
+        // platform still 0.8% of the trade, the payee the 0.7% plus the extra
+        e.buy_paying(SOL, fee_bps);
+        let c = e.curve();
+        assert_eq!((c.fees_owed, c.tail.rewards.held), (8 * SOL / 1_000, (70 + bps as u64) * SOL / 10_000));
+        // same on sells, and in the pool once bonded
+        let got = e.buy_paying(5 * SOL, fee_bps);
+        e.sell_paying(got / 2, fee_bps);
+        e.buy_paying(150 * SOL, fee_bps);
+        assert!(e.curve().bonded);
+        let who = e.relayer.insecure_clone();
+        e.boost_ok(&who, 300);
+        let more = e.buy_paying(SOL, fee_bps);
+        e.sell_paying(more, fee_bps);
+        if launch.payee.kind == FLOOR {
+            let mut last = (e.curve().tail.rewards.held, e.mint_account().supply);
+            e.hand_in_ok(got / 4);
+            floor_held_up(&e, &mut last);
+        }
+        let (a, to) = (e.authority.insecure_clone(), Pubkey::new_unique());
+        e.svm.airdrop(&to, 1_000_000_000).unwrap();
+        let (owed, held) = (e.curve().fees_owed, e.curve().tail.rewards.held);
+        e.ok(&[e.claim_ix(&a.pubkey(), &to)], &[&a]);
+        assert_eq!((e.lamports(&to), e.curve().tail.rewards.held), (1_000_000_000 + owed, held));
+        e.out += owed;
+        e.check_books();
+    }
+}
+
+#[test]
+fn an_extra_fee_is_whole_percents_upto_three_and_never_on_a_holders_coin() {
+    let mut e = Env::new();
+    let (r, mint) = (e.relayer.insecure_clone(), Keypair::new());
+    let m = mint.pubkey();
+    for l in [extra(100, holders()), extra(300, holders()), extra(50, floor()), extra(150, creator(Pubkey::new_unique())), extra(400, floor()), extra(u16::MAX, creator(Pubkey::new_unique()))] {
+        e.fails(&[e.launch_ix(&m, "X", "X", "", e.launch_payment(&m, &l), l)], &[&r, &mint], "BadExtraFee");
+    }
+    e.create_buying_fails(|e, m| e.create_and_buy_ix(m, SOL, recipient(1), e.first_buy_payment(m, SOL, &recipient(1)), extra(200, holders())), "BadExtraFee");
+    // w/o a payee there's no kind to put it after, a 0 kind doesn't decode
+    let mut ix = e.create_ix(&m, "N", "N", "", e.creation_payment(&m));
+    ix.data.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 100, 0]);
+    e.fails(&[ix], &[&r, &mint], "InstructionDidNotDeserialize");
+    // an opening starts over the whole fee, extra included
+    let opens = |fee_bps| Launch { opening: Opening { fee_bps, seconds: 60 }, ..extra(200, floor()) };
+    let ix = e.launch_ix(&m, "X", "X", "", e.launch_payment(&m, &opens(REWARDS_FEE + 200)), opens(REWARDS_FEE + 200));
+    e.fails(&[ix], &[&r, &mint], "BadOpening");
+    e.mint = e.create_launch("Opens", "OPENS", "", opens(REWARDS_FEE + 201)).0;
+    let got = e.buy_paying(SOL, REWARDS_FEE + 201);
+    e.after_creation(60);
+    e.sell_paying(got, REWARDS_FEE + 200);
+    e.check_books();
+}
+
+#[test]
+fn a_first_buy_pays_the_extra_too_and_its_the_creators() {
+    let mut e = Env::new();
+    let key = Pubkey::new_unique();
+    let fee_bps = REWARDS_FEE + 300;
+    let q = math::buy(&math::Reserves { fee_bps, ..math::Reserves::start() }, SOL).unwrap();
+    let part = math::rewards_part(q.fee, fee_bps);
+    e.create_buying(SOL, extra(300, creator(key)));
+    let c = e.curve();
+    assert_eq!((c.fee_bps, c.tail.rewards.kind, c.tail.rewards.key), (fee_bps, CREATOR, key));
+    assert_eq!((c.fees_owed, c.tail.rewards.held, part), (q.fee - part, part, 37 * SOL / 1_000));
+    e.check_books();
+    // and on a floor coin it's the floor's
+    e.create_buying(SOL, extra(100, floor()));
+    let q = math::buy(&math::Reserves { fee_bps: REWARDS_FEE + 100, ..math::Reserves::start() }, SOL).unwrap();
+    let c = e.curve();
+    assert_eq!((c.fee_bps, c.tail.rewards.kind, c.tail.rewards.held), (REWARDS_FEE + 100, FLOOR, math::rewards_part(q.fee, REWARDS_FEE + 100)));
+    e.check_books();
+}
+
+#[test]
 fn a_launch_is_sent_only_as_far_as_it_is_set() {
     let bytes = |l: Launch| {
         let mut v = vec![];
@@ -2352,11 +2439,16 @@ fn a_launch_is_sent_only_as_far_as_it_is_set() {
     assert_eq!(bytes(holders()), vec![0, 0, 0, 0, 0, 0, HOLDERS]);
     assert_eq!(bytes(creator(key)), [&[0, 0, 0, 0, 0, 0, CREATOR][..], key.as_ref()].concat());
     assert_eq!(bytes(floor()), vec![0, 0, 0, 0, 0, 0, FLOOR]);
-    // an unknown payee kind or a key cut short doesn't deserialize, and a creator can't be the default key
+    assert_eq!(bytes(extra(200, floor())), vec![0, 0, 0, 0, 0, 0, FLOOR, 200, 0]);
+    assert_eq!(bytes(extra(300, creator(key))), [&[0, 0, 0, 0, 0, 0, CREATOR][..], key.as_ref(), &[0x2c, 0x01]].concat());
+    for l in [Launch::default(), holders(), creator(key), floor(), extra(100, creator(key)), extra(300, floor())] {
+        assert_eq!(Launch::try_from_slice(&bytes(l)).unwrap(), l);
+    }
+    // an unknown payee kind, a key or extra fee cut short doesn't deserialize, and a creator can't be the default key
     let mut e = Env::new();
     let (r, mint) = (e.relayer.insecure_clone(), Keypair::new());
     let m = mint.pubkey();
-    for tail in [vec![0, 0, 0, 0, 0, 0, 4], vec![0, 0, 0, 0, 0, 0, CREATOR], [&[0, 0, 0, 0, 0, 0, CREATOR][..], &key.as_ref()[..31]].concat()] {
+    for tail in [vec![0, 0, 0, 0, 0, 0, 4], vec![0, 0, 0, 0, 0, 0, CREATOR], [&[0, 0, 0, 0, 0, 0, CREATOR][..], &key.as_ref()[..31]].concat(), vec![0, 0, 0, 0, 0, 0, FLOOR, 100]] {
         let mut ix = e.create_ix(&m, "N", "N", "", e.creation_payment(&m));
         ix.data.extend_from_slice(&tail);
         e.fails(&[ix], &[&r, &mint], "InstructionDidNotDeserialize");

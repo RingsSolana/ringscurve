@@ -30,6 +30,8 @@ pub const POOL_TOKENS: u64 = TOTAL_SUPPLY - CURVE_TOKENS;
 pub const FEE_BPS: u16 = 80;
 /// +0.7% on coins with rewards (holders, the creator or the floor), 1.5% all in
 pub const REWARDS_BPS: u16 = 70;
+/// creator and floor coins can add 1-3% more on top, it goes where the 0.7% goes
+pub const EXTRA_MAX_BPS: u16 = 300;
 pub const BPS: u64 = 10_000;
 /// a hand in gets 98% of its share of the floor, the 2% it leaves lifts the floor for the rest
 pub const HAND_IN_BPS: u64 = 9_800;
@@ -766,7 +768,7 @@ mod tests {
 
     #[test]
     fn a_trade_on_a_coin_with_rewards_leaves_the_platform_its_0_8_percent_whatever_its_fee() {
-        for (fee_bps, sol) in [(FEE_BPS + REWARDS_BPS, SOL), (FEE_BPS + REWARDS_BPS, 7_777), (9_900, SOL), (2_500, 123_456_789)] {
+        for (fee_bps, sol) in [(FEE_BPS + REWARDS_BPS, SOL), (FEE_BPS + REWARDS_BPS, 7_777), (FEE_BPS + REWARDS_BPS + EXTRA_MAX_BPS, 99_999), (9_900, SOL), (2_500, 123_456_789)] {
             let fee = fee_on(sol, fee_bps);
             let part = rewards_part(fee, fee_bps);
             assert!(part <= fee && (fee - part).abs_diff(sol * FEE_BPS as u64 / 10_000) <= 1, "{fee_bps} {sol}: {part}");
