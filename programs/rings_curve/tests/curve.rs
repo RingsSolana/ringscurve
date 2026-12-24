@@ -17,10 +17,10 @@ use anchor_spl::{
 };
 use litesvm::{types::TransactionMetadata, LiteSVM};
 use rings_curve::{
-    link, math, Config, CreatorClaimed, Curve, HandedIn, Launch, Opening, OpeningSet, Payee, PayoutEvent, Refilled, RewardsSet, RingRecipient, Stake,
-    StakeEvent, TradeEvent, UnstakeEvent, BUY_TERMS, CONFIG_SEED, CREATE_BUY_TERMS, CREATE_SPL_INTERFACE, CREATE_TERMS, CREATOR, CURVE_SEED, EXIT_SEED,
-    FLOOR, HAND_IN_TERMS, HOLDERS, MAX_PAYOUT_FEE, MAX_RELAY_FEE, METADATA_PROGRAM, METADATA_SEED, MIN_STAKE, NO_REWARDS, PAYOUT_MIN, POOL_PROGRAM,
-    REFILL_SOL, RING_CONFIG, RING_DEPOSIT, RING_TRANSACT, SELL_TERMS, SOL_SEED, STAKE_SEED, STAKE_TERMS,
+    link, math, Config, CreatorClaimed, Curve, HandedIn, Launch, Opening, OpeningSet, Payee, PayoutEvent, Refilled, RelayersSet, RewardsSet,
+    RingRecipient, Stake, StakeEvent, TradeEvent, UnstakeEvent, BUY_TERMS, CONFIG_SEED, CREATE_BUY_TERMS, CREATE_SPL_INTERFACE, CREATE_TERMS, CREATOR,
+    CURVE_SEED, EXIT_SEED, FLOOR, HAND_IN_TERMS, HOLDERS, MAX_PAYOUT_FEE, MAX_RELAYERS, MAX_RELAY_FEE, METADATA_PROGRAM, METADATA_SEED, MIN_STAKE,
+    NO_REWARDS, PAYOUT_MIN, POOL_PROGRAM, REFILL_SOL, RING_CONFIG, RING_DEPOSIT, RING_TRANSACT, SELL_TERMS, SOL_SEED, STAKE_SEED, STAKE_TERMS,
 };
 use solana_account::Account;
 use solana_keypair::Keypair;
@@ -492,6 +492,29 @@ impl Env {
             rings_curve::accounts::SetRelayer { payer: *payer, authority: *authority, program: rings_curve::ID, program_data: programdata(), config: config(), system_program: Pubkey::default() }
                 .to_account_metas(None),
         )
+    }
+    fn set_relayers_ix(&self, payer: &Pubkey, authority: &Pubkey, relayers: Vec<Pubkey>) -> Instruction {
+        Instruction::new_with_bytes(
+            rings_curve::ID,
+            &rings_curve::instruction::SetRelayers { relayers }.data(),
+            rings_curve::accounts::SetRelayers { payer: *payer, authority: *authority, program: rings_curve::ID, program_data: programdata(), config: config(), system_program: Pubkey::default() }
+                .to_account_metas(None),
+        )
+    }
+    /// the upgrade authority lists `keys` next to the config's relayer
+    fn list_relayers(&mut self, keys: &[Pubkey]) -> TransactionMetadata {
+        let a = self.authority.insecure_clone();
+        self.ok(&[self.set_relayers_ix(&a.pubkey(), &a.pubkey(), keys.to_vec())], &[&a])
+    }
+    /// a funded relayer of someone else's, listed and sending from here on. Returns ours
+    fn relay_as_listed(&mut self) -> Keypair {
+        let other = Keypair::new();
+        self.svm.airdrop(&other.pubkey(), 10 * SOL).unwrap();
+        self.list_relayers(&[other.pubkey()]);
+        std::mem::replace(&mut self.relayer, other)
+    }
+    fn config_account(&self) -> Config {
+        Config::try_deserialize(&mut self.svm.get_account(&config()).unwrap().data.as_slice()).unwrap()
     }
     fn init_ring_ix(&self, payer: &Pubkey, authority: &Pubkey) -> Instruction {
         Instruction::new_with_bytes(
@@ -1339,6 +1362,91 @@ fn the_upgrade_authority_names_the_relayer() {
     e.relay_fails(e.buy_ix(SOL, 0, recipient(1), None), "NotRelayer");
     e.relayer = next;
     e.relay_ok(e.buy_ix(SOL, 0, recipient(1), None));
+    e.check_books();
+}
+
+#[test]
+fn a_listed_relayer_creates_and_trades_like_ours_until_its_taken_off() {
+    let mut e = Env::new();
+    let ours = e.relay_as_listed();
+    let got = e.buy_paying(SOL, FEE);
+    e.sell_paying(got / 2, FEE);
+    e.create("Second Ring", "RING2", "https://rings.run/c/2.json");
+    // off the list its anyone again, ours never stopped
+    e.list_relayers(&[]);
+    e.relay_fails(e.buy_ix(SOL, 0, recipient(2), None), "NotRelayer");
+    e.relay_fails(e.sell_ix(got / 4, 0, recipient(2)), "NotRelayer");
+    let mint = Keypair::new();
+    e.create_fails(e.creation_payment(&mint.pubkey()), "NotRelayer");
+    e.relayer = ours;
+    e.sell_paying(got / 4, FEE);
+    assert_eq!(e.curve().trades, 3);
+    e.check_books();
+}
+
+#[test]
+fn a_listed_relayer_stakes_and_hands_in_but_payouts_and_refills_stay_with_ours() {
+    let mut e = Env::launched(holders());
+    let got = e.buy_paying(20 * SOL, REWARDS_FEE);
+    let ours = e.relay_as_listed();
+    let other = e.relayer.insecure_clone();
+    let (key, recs) = (Keypair::new(), records(50, 2));
+    let k = key.pubkey();
+    e.stake_ok(got / 2, &k, &recs);
+    e.clock(START + 2 * HOUR);
+    let heads = chain(&recs);
+    e.relay_fails(e.payout_ix(&k, recs[0].clone(), heads[1], 0), "NotRelayer");
+    e.fails(&[e.refill_ix(&k, chain(&records(60, 2))[0], 0)], &[&other, &key], "NotRelayer");
+    e.relayer = ours;
+    let owed = e.owed_now(&k);
+    assert_eq!(e.payout_ok(&k, &recs, 0, 0), owed);
+    // a hand in goes like a trade
+    e.relayer = other;
+    e.mint = e.create_launch("Floor", "FLR", "", floor()).0;
+    let got = e.buy_paying(40 * SOL, REWARDS_FEE);
+    e.hand_in_ok(got / 4);
+    e.check_books();
+}
+
+#[test]
+fn only_the_upgrade_authority_lists_relayers_and_16_at_most() {
+    let mut e = Env::new();
+    let stranger = Keypair::new();
+    e.svm.airdrop(&stranger.pubkey(), SOL).unwrap();
+    e.fails(&[e.set_relayers_ix(&stranger.pubkey(), &stranger.pubkey(), vec![stranger.pubkey()])], &[&stranger], "NotUpgradeAuthority");
+    let keys: Vec<Pubkey> = (0..=MAX_RELAYERS).map(|_| Pubkey::new_unique()).collect();
+    let a = e.authority.insecure_clone();
+    e.fails(&[e.set_relayers_ix(&a.pubkey(), &a.pubkey(), keys.clone())], &[&a], "TooManyRelayers");
+    let m = e.list_relayers(&keys[..MAX_RELAYERS]);
+    assert_eq!(events(&m), vec![RelayersSet { relayers: keys[..MAX_RELAYERS].to_vec() }.data()]);
+    let c = e.config_account();
+    assert_eq!((c.relayer, c.others.0), (e.relayer.pubkey(), keys[..MAX_RELAYERS].to_vec()));
+    // a shorter list leaves nothing of the long one behind
+    e.list_relayers(&keys[3..5]);
+    assert_eq!(e.config_account().others.0, keys[3..5].to_vec());
+    assert_eq!(e.svm.get_account(&config()).unwrap().data.len(), 8 + Config::INIT_SPACE);
+    e.relay_ok(e.buy_ix(SOL, 0, recipient(1), None));
+    e.check_books();
+}
+
+#[test]
+fn a_config_from_before_the_list_still_trades_and_grows_on_its_first_list() {
+    let mut e = Env::new();
+    // what the deployed programs hold: relayer and bump, rent for just those
+    let mut acc = e.svm.get_account(&config()).unwrap();
+    acc.data.truncate(8 + 33);
+    acc.lamports = e.svm.minimum_balance_for_rent_exemption(8 + 33);
+    e.svm.set_account(config(), acc).unwrap();
+    assert!(e.config_account().others.0.is_empty());
+    e.relay_ok(e.buy_ix(SOL, 0, recipient(1), None));
+    let (a, ours) = (e.authority.insecure_clone(), e.relayer.pubkey());
+    e.fails(&[e.set_relayer_ix(&a.pubkey(), &a.pubkey(), ours)], &[&a], "ConstraintSpace");
+    e.list_relayers(&[]);
+    let acc = e.svm.get_account(&config()).unwrap();
+    let full = 8 + Config::INIT_SPACE;
+    assert_eq!((acc.data.len(), acc.lamports), (full, e.svm.minimum_balance_for_rent_exemption(full)));
+    e.ok(&[e.set_relayer_ix(&a.pubkey(), &a.pubkey(), ours)], &[&a]);
+    e.relay_ok(e.buy_ix(SOL, 0, recipient(2), None));
     e.check_books();
 }
 

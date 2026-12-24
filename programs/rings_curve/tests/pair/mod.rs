@@ -745,6 +745,18 @@ fn pair_trades_pay_in_sol_swap_through_the_pairs_program_and_run_the_curve_in_us
 }
 
 #[test]
+fn a_listed_relayer_makes_and_trades_pair_coins_too() {
+    let mut e = Env::paired(Launch::default());
+    e.after_creation(1);
+    e.relay_as_listed();
+    e.relay_fee = 10_000;
+    let a = e.buy_pair_paying(3 * SOL);
+    e.sell_pair_paying(a / 2);
+    e.create_pair_launch(Launch::default());
+    e.check_books();
+}
+
+#[test]
 fn a_pair_trade_refuses_a_swap_that_short_changes_it_or_one_the_payment_didnt_sign() {
     let mut e = Env::paired(Launch::default());
     e.relay_fee = 10_000;

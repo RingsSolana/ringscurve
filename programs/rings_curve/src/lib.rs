@@ -9,9 +9,9 @@
 //!   out is the boost: 15 SOL buys and burns over the first 5 min, the rest goes to the platform.
 //! - floor coins (rising floor vow) keep their 0.7% as a floor under every token. `hand_in` pays 98% of a share of
 //!   it and burns the tokens, so the floor per token only goes up.
-//! - relayer only: create, create_and_buy, buy, sell, hand_in, stake, payout, refill. anyone: exit, boost, and
-//!   unstake/claim_creator with the stake/creator key signing. upgrade authority: set_relayer, init_ring, claim_fees,
-//!   and close_curve on devnet builds.
+//! - relayer only (ours or one `set_relayers` lists): create, create_and_buy, buy, sell, hand_in, stake. ours alone:
+//!   payout, refill. anyone: exit, boost, and unstake/claim_creator with the stake/creator key signing. upgrade
+//!   authority: set_relayer, set_relayers, init_ring, claim_fees, and close_curve on devnet builds.
 //! - tokens only leave the ring into the curve (sell, hand_in, stake) and no note gets made outside it. Proofs or
 //!   stake/creator keys fix where things pay out, the relayer cant redirect them. Public: reserves, metadata and
 //!   trade sizes.
@@ -56,6 +56,8 @@ pub const URI_MAX: usize = 200;
 /// Relay fee cap on trades, hand ins, exits, stakes and creator claims. A sig + one nullifier costs 10k lamports
 /// on devnet.
 pub const MAX_RELAY_FEE: u64 = 1_000_000;
+/// how many relayers `set_relayers` can list next to ours
+pub const MAX_RELAYERS: usize = 16;
 /// Metaplex metadata, and token-2022 whose token accounts `ring_call` checks too.
 pub const METADATA_PROGRAM: Pubkey = pubkey!("metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s");
 pub const TOKEN_2022: Pubkey = pubkey!("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
@@ -385,13 +387,22 @@ impl Route {
 pub mod rings_curve {
     use super::*;
 
-    /// Upgrade authority only. Sets the one relayer allowed to send creates, trades, hand ins, stakes, payouts and
-    /// refills.
+    /// Upgrade authority only. Sets our relayer: it sends creates, trades, hand ins and stakes, and is the only one
+    /// for payouts and refills.
     pub fn set_relayer(ctx: Context<SetRelayer>, relayer: Pubkey) -> Result<()> {
         let config = &mut ctx.accounts.config;
         config.relayer = relayer;
         config.bump = ctx.bumps.config;
         emit!(RelayerSet { relayer });
+        Ok(())
+    }
+
+    /// Upgrade authority only. Other relayers, trusted like ours for creates, trades, hand ins and stakes. Replaces
+    /// the whole list, an empty one clears it.
+    pub fn set_relayers(ctx: Context<SetRelayers>, relayers: Vec<Pubkey>) -> Result<()> {
+        require!(relayers.len() <= MAX_RELAYERS, CurveError::TooManyRelayers);
+        ctx.accounts.config.others = Relayers(relayers.clone());
+        emit!(RelayersSet { relayers });
         Ok(())
     }
 
@@ -2040,7 +2051,7 @@ pub struct Create<'info> {
     #[account(seeds = [CONFIG_SEED], bump = config.bump)]
     pub config: Box<Account<'info, Config>>,
     /// pays for the new accounts + tx, the payment pays it back
-    #[account(mut, address = config.relayer @ CurveError::NotRelayer)]
+    #[account(mut, constraint = config.trusts(&relayer.key()) @ CurveError::NotRelayer)]
     pub relayer: Signer<'info>,
     /// relayer is mint authority just for the one mint_to, dropped in the same ix
     #[account(init, payer = relayer, mint::decimals = math::DECIMALS, mint::authority = relayer, mint::token_program = token_program)]
@@ -2105,6 +2116,21 @@ pub struct SetRelayer<'info> {
 }
 
 #[derive(Accounts)]
+pub struct SetRelayers<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    pub authority: Signer<'info>,
+    #[account(constraint = program.programdata_address()? == Some(program_data.key()))]
+    pub program: Program<'info, crate::program::RingsCurve>,
+    #[account(constraint = program_data.upgrade_authority_address == Some(authority.key()) @ CurveError::NotUpgradeAuthority)]
+    pub program_data: Account<'info, ProgramData>,
+    /// a config from before the list grows to full size here, set_relayer wants that size
+    #[account(mut, seeds = [CONFIG_SEED], bump = config.bump, realloc = 8 + Config::INIT_SPACE, realloc::payer = payer, realloc::zero = false)]
+    pub config: Account<'info, Config>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
 pub struct InitRing<'info> {
     #[account(mut)]
     pub payer: Signer<'info>,
@@ -2154,7 +2180,7 @@ pub struct TradeRing<'info> {
     #[account(seeds = [CONFIG_SEED], bump = config.bump)]
     pub config: Box<Account<'info, Config>>,
     /// pays the tx, gets the relay fee
-    #[account(mut, address = config.relayer @ CurveError::NotRelayer)]
+    #[account(mut, constraint = config.trusts(&relayer.key()) @ CurveError::NotRelayer)]
     pub relayer: Signer<'info>,
 }
 
@@ -2220,7 +2246,7 @@ pub struct HandIn<'info> {
     #[account(seeds = [CONFIG_SEED], bump = config.bump)]
     pub config: Box<Account<'info, Config>>,
     /// pays the tx, gets the relay fee
-    #[account(mut, address = config.relayer @ CurveError::NotRelayer)]
+    #[account(mut, constraint = config.trusts(&relayer.key()) @ CurveError::NotRelayer)]
     pub relayer: Signer<'info>,
 }
 
@@ -2274,7 +2300,7 @@ pub struct StakeRing<'info> {
     #[account(seeds = [CONFIG_SEED], bump = config.bump)]
     pub config: Box<Account<'info, Config>>,
     /// pays the tx, gets the relay fee
-    #[account(mut, address = config.relayer @ CurveError::NotRelayer)]
+    #[account(mut, constraint = config.trusts(&relayer.key()) @ CurveError::NotRelayer)]
     pub relayer: Signer<'info>,
 }
 
@@ -2687,6 +2713,41 @@ pub struct CloseCurve<'info> {
 pub struct Config {
     pub relayer: Pubkey,
     pub bump: u8,
+    pub others: Relayers,
+}
+
+impl Config {
+    pub fn trusts(&self, key: &Pubkey) -> bool {
+        *key == self.relayer || self.others.0.contains(key)
+    }
+}
+
+/// Relayers `set_relayers` lists next to ours. Configs from before the list end at `bump`, that reads as none.
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct Relayers(pub Vec<Pubkey>);
+
+impl Space for Relayers {
+    const INIT_SPACE: usize = 4 + 32 * MAX_RELAYERS;
+}
+
+impl AnchorSerialize for Relayers {
+    fn serialize<W: Write>(&self, w: &mut W) -> IoResult<()> {
+        self.0.serialize(w)
+    }
+}
+
+impl AnchorDeserialize for Relayers {
+    fn deserialize_reader<R: Read>(r: &mut R) -> IoResult<Relayers> {
+        let mut first = [0u8; 1];
+        if r.read(&mut first)? == 0 {
+            return Ok(Relayers::default());
+        }
+        let keys = Vec::<Pubkey>::deserialize_reader(&mut (&first[..]).chain(&mut *r))?;
+        if keys.len() > MAX_RELAYERS {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        Ok(Relayers(keys))
+    }
 }
 
 /// One per pair mint at ["pair", mint], the upgrade authority sets it. New coins copy the curve shape and boost, the
@@ -2848,6 +2909,11 @@ impl Stake {
 #[event]
 pub struct RelayerSet {
     pub relayer: Pubkey,
+}
+
+#[event]
+pub struct RelayersSet {
+    pub relayers: Vec<Pubkey>,
 }
 
 #[event]
@@ -3055,7 +3121,7 @@ pub enum CurveError {
     BadRecipient,
     #[msg("The relay fee is over the cap or not below the amount")]
     BadRelayFee,
-    #[msg("Only the relayer named in the config can send this")]
+    #[msg("Only a relayer the config names can send this")]
     NotRelayer,
     #[msg("Tokens can't leave the ring or come into it from a wallet")]
     TokensStayInRing,
@@ -3105,4 +3171,6 @@ pub enum CurveError {
     BadRate,
     #[msg("A pair needs a curve that holds together and a boost under what it leaves in its pool")]
     BadPair,
+    #[msg("The config lists 16 other relayers at most")]
+    TooManyRelayers,
 }
