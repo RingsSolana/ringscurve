@@ -1,7 +1,8 @@
 # rings_curve
 
 Solana program for Rings Curve. Every coin gets its own constant product bonding curve, from a 30 SOL to a 420 SOL
-market cap, and once the curve sells out the coin keeps trading as a pool on the same reserves.
+market cap, and once the curve sells out the coin keeps trading as a pool on the same reserves. A coin can also run
+its curve in USDC. People still pay and get SOL, the program swaps for them in the same instruction.
 
 Trades only happen inside the program's ring in Helius's shielded pool. A relayer sends them for the trader, so the
 trader's wallet never shows up in a trade.
@@ -12,7 +13,7 @@ SOL, so 0.3 to 4.2).
 - `programs/rings_curve/src/lib.rs` - accounts, instructions, events, errors
 - `programs/rings_curve/src/math.rs` - curve, pool and fee math
 - `programs/rings_curve/tests` - LiteSVM tests
-- `tests/` - stand-ins the tests load (the pool and a cpi caller), never deployed
+- `tests/` - stand-ins the tests load (the pool, a swap and a cpi caller), never deployed
 
 There's no IDL, `idl-build` doesn't compile. The launch args and the curve's tail are encoded by hand, see
 the codecs in lib.rs.

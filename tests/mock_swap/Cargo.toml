@@ -1,0 +1,20 @@
+[package]
+name = "mock_swap"
+version = "0.1.0"
+description = "Test stand-in for Raydium's CPMM swap, for rings_curve's LiteSVM tests only"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[features]
+no-entrypoint = []
+
+[dependencies]
+anchor-lang = "1.2.0"
+anchor-spl = { version = "1.2.0", features = ["token"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }

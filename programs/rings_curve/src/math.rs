@@ -8,6 +8,7 @@
 //!   outside the pool.
 //! - fees: 0.8%, 1.5% w/ rewards, legacy coins 1%. Coins w/ rewards can open higher (`opening_fee`), the platform
 //!   still gets just its 0.8%. Holder rewards: `Stream`, floor coins: `hand_in`.
+//! - pair coins run the same math in their pair coin's units, on their own shape (`Reserves::starting`) and boost.
 //! - rounding always favours the reserves, x*y never drops on the curve or in the pool.
 
 pub const LAMPORTS_PER_SOL: u64 = 1_000_000_000;
@@ -68,12 +69,16 @@ pub struct Reserves {
 
 impl Reserves {
     pub fn start() -> Reserves {
+        Reserves::starting(BASE_SOL, TOKENS_END, CURVE_TOKENS)
+    }
+    /// a fresh curve of any shape, pair coins bring theirs
+    pub fn starting(base: u64, tokens_end: u64, curve_tokens: u64) -> Reserves {
         Reserves {
-            base_sol: BASE_SOL,
-            tokens_end: TOKENS_END,
-            curve_tokens: CURVE_TOKENS,
+            base_sol: base,
+            tokens_end,
+            curve_tokens,
             sol_reserve: 0,
-            tokens_for_sale: CURVE_TOKENS,
+            tokens_for_sale: curve_tokens,
             pool_tokens: 0,
             bonded: false,
             fee_bps: FEE_BPS,
@@ -202,13 +207,18 @@ pub fn sell(r: &Reserves, tokens_in: u64) -> Result<Sell, MathError> {
 /// Boost due `elapsed` secs after bonding, `supply` = current supply. It's what the pace has reached minus what's
 /// allready spent. The last one also hands the platform the SOL no sale could ever take out.
 pub fn boost(r: &Reserves, supply: u64, elapsed: u64) -> Result<Option<Boost>, MathError> {
-    if !r.bonded || r.base_sol >= BOOST_SOL {
+    boost_of(r, supply, elapsed, BOOST_SOL)
+}
+
+/// `boost` for a coin that spends `total` on it, pair coins have their own
+pub fn boost_of(r: &Reserves, supply: u64, elapsed: u64, total: u64) -> Result<Option<Boost>, MathError> {
+    if !r.bonded || r.base_sol >= total {
         return Ok(None);
     }
     let last = elapsed >= BOOST_SECONDS;
-    let reached = (BOOST_SOL as u128 * elapsed.min(BOOST_SECONDS) as u128 / BOOST_SECONDS as u128) as u64;
+    let reached = (total as u128 * elapsed.min(BOOST_SECONDS) as u128 / BOOST_SECONDS as u128) as u64;
     let sol = reached.saturating_sub(r.base_sol);
-    if !last && sol < BOOST_STEP {
+    if !last && sol < total / 60 {
         return Ok(None);
     }
     let (x, y) = (r.x() + sol as u128, r.y());
@@ -253,6 +263,17 @@ impl Reserves {
         }
         Ok(())
     }
+}
+
+/// What no sale can take out of a curve of this shape once it bonds: x*y/supply with every token back in its pool.
+/// A boost has to stay under it. None if the shape doesn't work at all.
+pub fn stuck(base: u64, tokens_end: u64, curve_tokens: u64) -> Option<u64> {
+    if base == 0 || tokens_end == 0 || curve_tokens == 0 || curve_tokens >= TOTAL_SUPPLY {
+        return None;
+    }
+    let k = (base as u128).checked_mul(tokens_end as u128 + curve_tokens as u128)?;
+    let reserve = ceil_div(k, tokens_end as u128) - base as u128;
+    u64::try_from(reserve * (TOTAL_SUPPLY - curve_tokens) as u128 / TOTAL_SUPPLY as u128).ok()
 }
 
 /// rewards' share of a `fee` charged at `fee_bps`: all of it but the platforms FEE_BPS of the trade, so an opening

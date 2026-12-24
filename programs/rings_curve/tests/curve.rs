@@ -2,7 +2,8 @@
 //! transfer would, the real pool runs in the web app's scripts/curve-ring-local-e2e.mjs against the local stack.
 //! Build first, README.md's "Build and test" has the whole recipe: both rings_curve builds (full and devnet),
 //! tests/mock_pool and tests/caller, then `cargo test -p rings_curve` with and without `--features devnet`. The
-//! tests wont load a .so older than its sources.
+//! tests wont load a .so older than its sources. tests/mock_swap stands in for Raydium's CPMM, the pair coin tests
+//! (pair/mod.rs) swap on it.
 use anchor_lang::{
     prelude::{AccountMeta, Pubkey},
     pubkey,
@@ -34,6 +35,8 @@ const PROTOCOL_CONFIG: Pubkey = pubkey!("EienwBSpsbAetT3RAAMzVA9rB5RHgCF7yTH7FFS
 const SPL_TOKEN: Pubkey = spl_token::ID;
 /// tests/caller: cpi's the ix data as is into the program in account 0
 const CALLER: Pubkey = Pubkey::new_from_array([0xca; 32]);
+/// tests/mock_swap, takes CPMM's swap_base_input
+const SWAP: Pubkey = Pubkey::new_from_array([0x5a; 32]);
 /// one SOL as the curve counts it, devnet builds run at 1/100
 const SOL: u64 = 1_000_000_000 / math::SOL_SCALE;
 /// litesvm's fee per signature
@@ -269,6 +272,10 @@ struct Env {
     out: u64,
     /// tokens burned per coin, by its boosts and hand ins
     burned: std::collections::HashMap<Pubkey, u64>,
+    /// SOL the mock swap's pool started with, 0 = no pool. Pair trades move SOL in and out of it
+    swap_sol: u64,
+    /// every account that can hold the test USDC, check_usdc adds them up
+    usdc_accounts: Vec<Pubkey>,
 }
 
 impl Env {
@@ -283,6 +290,7 @@ impl Env {
             (rings_curve::ID, "rings_curve", curve_out, "src"),
             (POOL_PROGRAM, "mock_pool", "deploy", "../../tests/mock_pool/src"),
             (CALLER, "caller", "deploy", "../../tests/caller/src"),
+            (SWAP, "mock_swap", "deploy", "../../tests/mock_swap/src"),
         ] {
             let so = format!("{dir}/../../target/{out}/{name}.so");
             let built = std::fs::metadata(&so).and_then(|m| m.modified()).unwrap_or_else(|_| panic!("build {so} first (README.md)"));
@@ -324,6 +332,8 @@ impl Env {
             stakes: vec![],
             out: 0,
             burned: std::collections::HashMap::new(),
+            swap_sol: 0,
+            usdc_accounts: vec![],
         };
         let a = env.authority.insecure_clone();
         env.ok(&[env.set_relayer_ix(&a.pubkey(), &a.pubkey(), env.relayer.pubkey())], &[&a]);
@@ -444,7 +454,8 @@ impl Env {
     /// create w/ a first buy of `buy` for recipient(1), which becomes the current coin. Relayer has to break even
     fn create_buying(&mut self, buy: u64, launch: impl Into<Launch>) -> TransactionMetadata {
         let launch = launch.into();
-        let (r, mint) = (self.relayer.insecure_clone(), Keypair::new());
+        // fixed like create_launch's: a random mint's pda searches could take it past 200k
+        let (r, mint) = (self.relayer.insecure_clone(), Keypair::new_from_array([0x40 + self.mints.len() as u8; 32]));
         let key = (launch.payee.kind == CREATOR).then_some(launch.payee.key);
         let ix = self.create_and_buy_ix(&mint.pubkey(), buy, recipient(1), self.first_buy_payment_for(&mint.pubkey(), buy, &recipient(1), key), launch);
         let before = self.lamports(&r.pubkey());
@@ -502,14 +513,23 @@ impl Env {
     /// fake initialized token acct for `owner` at its ata address, written straight into the svm
     fn token_account(&mut self, owner: &Pubkey, mint: &Pubkey, amount: u64) -> Pubkey {
         let adress = ata(owner, mint);
+        self.token_account_at(adress, owner, mint, amount);
+        adress
+    }
+    /// same at any address. wSOL ones hold the amount as lamports on top of rent, like the token program wants
+    fn token_account_at(&mut self, adress: Pubkey, owner: &Pubkey, mint: &Pubkey, amount: u64) {
         let mut data = vec![0u8; 165];
         data[..32].copy_from_slice(mint.as_ref());
         data[32..64].copy_from_slice(owner.as_ref());
         data[64..72].copy_from_slice(&amount.to_le_bytes());
         data[108] = 1;
-        let lamports = self.svm.minimum_balance_for_rent_exemption(165);
+        let mut lamports = self.svm.minimum_balance_for_rent_exemption(165);
+        if *mint == spl_token::native_mint::ID {
+            data[109] = 1;
+            data[113..121].copy_from_slice(&lamports.to_le_bytes());
+            lamports += amount;
+        }
         self.svm.set_account(adress, Account { lamports, data, owner: SPL_TOKEN, executable: false, rent_epoch: 0 }).unwrap();
-        adress
     }
 
     /// relayer-paid ring transfer w/ `legs` and `outs`, laid out like the pool's as far as anything here reads it
@@ -591,7 +611,12 @@ impl Env {
         self.transfer(&[Leg::Tokens(tokens, self.mint, token_vault_of(&self.mint))], &notes())
     }
     fn trade_metas(&self, payment: Vec<AccountMeta>) -> Vec<AccountMeta> {
-        let mut metas = rings_curve::accounts::TradeRing {
+        let mut metas = self.trade_accounts().to_account_metas(None);
+        metas.extend(payment);
+        metas
+    }
+    fn trade_accounts(&self) -> rings_curve::accounts::TradeRing {
+        rings_curve::accounts::TradeRing {
             curve: curve_of(&self.mint),
             mint: self.mint,
             sol_vault: vault_of(&self.mint),
@@ -606,9 +631,6 @@ impl Env {
             config: config(),
             relayer: self.relayer.pubkey(),
         }
-        .to_account_metas(None);
-        metas.extend(payment);
-        metas
     }
     /// buy paid with `p`, signs the buy terms into it
     fn buy_with(&self, p: Payment, min_tokens_out: u64, to: RingRecipient, refund: Option<RingRecipient>) -> Instruction {
@@ -811,12 +833,12 @@ impl Env {
         let fee = self.curve().fee_bps;
         self.sell_paying(tokens, fee)
     }
-    /// boost from `who` at `secs`, checked against math::boost. Burns, moves no SOL
+    /// boost from `who` at `secs`, checked against math::boost (pair coins: their own boost). Burns, moves no SOL
     fn boost_ok(&mut self, who: &Keypair, secs: u64) -> math::Boost {
         self.after_bonding(secs);
         let (c, supply) = (self.curve(), self.mint_account().supply);
         let mut r = c.reserves();
-        let b = math::boost(&r, supply, secs).unwrap().unwrap();
+        let b = math::boost_of(&r, supply, secs, c.boost_total()).unwrap().unwrap();
         r.apply_boost(&b).unwrap();
         let vault = self.lamports(&vault_of(&self.mint));
         self.ok(&[self.boost_ix()], &[who]);
@@ -856,16 +878,24 @@ impl Env {
     fn vault_rent(&self) -> u64 {
         self.svm.minimum_balance_for_rent_exemption(0)
     }
-    /// vault = rent + reserve + unclaimed fees + unpaid rewards, every token is in the curve, staked, in the ring or
-    /// burned, SOL only moves between ring, vaults and stakes (or out), and once bonded the reserve covers all ring tokens
+    /// vault = rent + reserve + unclaimed fees + unpaid rewards (pair coins: their pair vault holds those, the SOL
+    /// vault just rent), every token is in the curve, staked, in the ring or burned, SOL only moves between ring,
+    /// vaults, stakes and the swap's pool (or out), and once bonded the reserve covers all ring tokens
     fn check_books(&self) {
         let c = self.curve();
         let vault = self.lamports(&vault_of(&self.mint));
-        assert_eq!(vault, self.vault_rent() + c.sol_reserve + c.fees_owed + c.tail.rewards.held);
+        let owed = c.sol_reserve + c.fees_owed + c.tail.rewards.held;
+        if c.paired() {
+            assert_eq!((vault, self.tokens(&ata(&curve_of(&self.mint), &c.tail.pair.mint))), (self.vault_rent(), owed));
+            self.check_usdc();
+        } else {
+            assert_eq!(vault, self.vault_rent() + owed);
+        }
         let vaults: u64 = self.mints.iter().map(|m| self.lamports(&vault_of(m))).sum();
         let stakes: u64 = self.stakes.iter().map(|s| self.lamports(s)).sum();
-        assert_eq!(self.ring_sol() + vaults + stakes + self.out, RING_SOL);
-        let held = if c.bonded { c.pool_tokens } else { math::POOL_TOKENS + c.tokens_for_sale };
+        let swap = if self.swap_sol > 0 { self.lamports(&pair::swap_vault(&spl_token::native_mint::ID)) } else { 0 };
+        assert_eq!(self.ring_sol() + vaults + stakes + self.out + swap, RING_SOL + self.swap_sol);
+        let held = if c.bonded { c.pool_tokens } else { math::TOTAL_SUPPLY - c.curve_tokens + c.tokens_for_sale };
         let in_curve = self.tokens(&token_vault_of(&self.mint));
         assert_eq!(in_curve, held + c.tail.rewards.staked);
         let supply = self.mint_account().supply;
@@ -3236,3 +3266,5 @@ fn floor_compute_units_leave_room_for_the_pool() {
     println!("compute units with the mock pool: hand in {curve}, in the pool {pool}");
     assert!(curve < 70_000 && pool < 70_000);
 }
+
+mod pair;
