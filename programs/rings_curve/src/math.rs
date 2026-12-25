@@ -299,6 +299,12 @@ pub fn hand_in(floor: u64, supply: u64, tokens: u64) -> Result<u64, MathError> {
     Ok(sol as u64)
 }
 
+/// A loan on `tokens` out of `supply`: 98% of their share of what the pot is worth with its loans back in. Lending
+/// keeps pot + lent the same, so every token can still borrow as much as before.
+pub fn loan(pot: u64, lent: u64, supply: u64, tokens: u64) -> Result<u64, MathError> {
+    hand_in(pot.checked_add(lent).ok_or(MathError::Overflow)?, supply, tokens)
+}
+
 pub fn window_end(now: i64) -> i64 {
     (now.div_euclid(WINDOW) + 1) * WINDOW
 }
@@ -943,6 +949,65 @@ mod tests {
             assert_eq!(start + came, floor + paid);
             assert!(supply >= TOTAL_SUPPLY / 2);
             assert!(no_lower(start, TOTAL_SUPPLY, floor, supply));
+        }
+    }
+
+    #[test]
+    fn a_loan_counts_whats_lent_out() {
+        assert_eq!(loan(SOL, 0, TOTAL_SUPPLY, TOTAL_SUPPLY / 10), Ok(SOL / 10 * 98 / 100));
+        // half the pot lent out, a token borrows the same
+        assert_eq!(loan(SOL / 2, SOL / 2, TOTAL_SUPPLY, TOTAL_SUPPLY / 10), loan(SOL, 0, TOTAL_SUPPLY, TOTAL_SUPPLY / 10));
+        assert_eq!(loan(0, 1_000_000, 1_000, 1), Ok(980));
+        assert_eq!(loan(0, 0, TOTAL_SUPPLY, TOTAL_SUPPLY / 2), Err(MathError::Zero));
+        assert_eq!(loan(SOL, SOL, 1_000, 1_000), Err(MathError::TooMany));
+        assert_eq!(loan(u64::MAX, 1, TOTAL_SUPPLY, 1), Err(MathError::Overflow));
+    }
+
+    #[test]
+    fn the_pot_always_covers_every_loan_and_never_loses() {
+        let mut rng = Rng(0x10A2_0000_0000_0001);
+        for _ in 0..300 {
+            // tokens people hold, each can lock some or pay back a loan
+            let mut free: Vec<u64> = (0..1 + rng.below(20)).map(|_| 1 + rng.below(TOTAL_SUPPLY / 40)).collect();
+            let mut loans: Vec<(u64, u64)> = vec![];
+            let (mut pot, mut lent) = (rng.below(500 * SOL), 0u64);
+            let start = pot;
+            let mut came = 0;
+            for _ in 0..200 {
+                if rng.below(3) == 0 {
+                    let fee = rng.below(SOL);
+                    pot += fee;
+                    came += fee;
+                }
+                if !loans.is_empty() && rng.below(3) == 0 {
+                    let (tokens, owed) = loans.swap_remove(rng.below(loans.len() as u64) as usize);
+                    pot += owed;
+                    lent -= owed;
+                    free.push(tokens);
+                    continue;
+                }
+                free.retain(|f| *f > 0);
+                if free.is_empty() {
+                    continue;
+                }
+                let i = rng.below(free.len() as u64) as usize;
+                let part = if rng.below(2) == 0 { free[i] } else { 1 + rng.below(free[i]) };
+                let Ok(sol) = loan(pot, lent, TOTAL_SUPPLY, part) else {
+                    continue;
+                };
+                assert!(sol <= pot, "{pot} {lent} {sol} {part}");
+                pot -= sol;
+                lent += sol;
+                free[i] -= part;
+                loans.push((part, sol));
+            }
+            assert_eq!(start + came, pot + lent);
+            assert_eq!(lent, loans.iter().map(|l| l.1).sum::<u64>());
+            // everyone still free could borrow on all of it at once
+            let rest: u64 = free.iter().sum();
+            if rest > 0 {
+                assert!(loan(pot, lent, TOTAL_SUPPLY, rest).map_or(true, |sol| sol <= pot));
+            }
         }
     }
 

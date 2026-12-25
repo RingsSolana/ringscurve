@@ -1,6 +1,6 @@
 //! Pair coins (USDC). The curve runs in USDC, trades still pay and get paid in SOL, swapped through
-//! tests/mock_swap (CPMM's swap_base_input) which the pair config names. Rewards, the floor and platform fees stay
-//! in USDC.
+//! tests/mock_swap (CPMM's swap_base_input) which the pair config names. Rewards, the floor, loans and platform fees
+//! stay in USDC.
 use super::*;
 use rings_curve::instruction::SetPair as PairArgs;
 use rings_curve::{
@@ -428,6 +428,74 @@ impl Env {
         self.check_books();
         out
     }
+    fn borrow_pair_ix(&self, tokens: u64, key: &Pubkey, min_out: u64) -> Instruction {
+        let p = self.token_payment(tokens).signing(borrow_terms(&self.mint, &self.tree, self.stake_fee, &recipient(6), key));
+        self.borrow_pair_as_is(p, key, min_out)
+    }
+    fn borrow_pair_as_is(&self, p: Payment, key: &Pubkey, min_out: u64) -> Instruction {
+        let mut metas = rings_curve::accounts::BorrowPair {
+            borrow: self.borrow_accounts(key),
+            pair: pair_config_of(&USDC),
+            pair_mint: USDC,
+            pair_vault: pair_vault_of(&self.mint),
+            pool_pair: ring_tokens(&USDC),
+        }
+        .to_account_metas(None);
+        metas.extend(p.accounts);
+        let data = rings_curve::instruction::BorrowPair { min_out, to: recipient(6), relay_fee: self.stake_fee, payment: p.data }.data();
+        Instruction::new_with_bytes(rings_curve::ID, &data, metas)
+    }
+    /// borrow_ok on a pair coin: the loan is USDC out of the pot, the relay fee still SOL out of the loan's pda
+    fn borrow_pair_ok(&mut self, tokens: u64, key: &Keypair) -> u64 {
+        let k = key.pubkey();
+        self.fund_loan(&k, self.loan_rent() + self.stake_fee);
+        let (was, supply, ring) = (self.curve().tail.rewards, self.mint_account().supply, self.ring_tokens());
+        let amount = math::loan(was.held, was.paid, supply, tokens).unwrap();
+        let r = self.relayer.pubkey();
+        let (vault, sol) = (self.usdc(&pair_vault_of(&self.mint)), self.lamports(&r));
+        let m = self.borrow_send(self.borrow_pair_ix(tokens, &k, amount), key).unwrap_or_else(|e| panic!("transaction failed: {e}"));
+        assert_eq!(deposits(&m), vec![(amount, owner(6))]);
+        let now = self.curve().tail.rewards;
+        assert_eq!((now.held, now.paid, now.staked, now.stakes), (was.held - amount, was.paid + amount, was.staked + tokens, was.stakes + 1));
+        assert_eq!((self.usdc(&pair_vault_of(&self.mint)), self.ring_tokens()), (vault - amount, ring - tokens));
+        assert_eq!((self.lamports(&loan_of(&self.mint, &k)), self.lamports(&r)), (self.loan_rent(), sol + self.stake_fee - 2 * SIG_FEE));
+        let ev = Borrowed { mint: self.mint, key: k, tokens, amount, fee: self.stake_fee, pot: now.held, lent: now.paid, locked: now.staked, time: self.now() };
+        assert_eq!(events(&m), vec![ev.data()]);
+        self.out += self.stake_fee;
+        self.check_books();
+        amount
+    }
+    /// `amount` of the ring's USDC into the pair vault for key's loan
+    fn repay_pair_ix(&self, amount: u64, key: &Pubkey, relay_fee: u64) -> Instruction {
+        let p = self.transfer(&[Leg::Tokens(amount, USDC, pair_vault_of(&self.mint))], &notes()).signing(repay_terms(&self.mint, key));
+        self.repay_pair_as_is(p, key, relay_fee)
+    }
+    fn repay_pair_as_is(&self, p: Payment, key: &Pubkey, relay_fee: u64) -> Instruction {
+        let mut metas =
+            rings_curve::accounts::RepayPair { repay: self.repay_accounts(key), pair: pair_config_of(&USDC), pair_mint: USDC, pair_vault: pair_vault_of(&self.mint) }
+                .to_account_metas(None);
+        metas.extend(p.accounts);
+        let data = rings_curve::instruction::RepayPair { tokens_to: recipient(42), sol_to: recipient(43), spl_bump: 255, relay_fee, payment: p.data }.data();
+        Instruction::new_with_bytes(rings_curve::ID, &data, metas)
+    }
+    /// pays key's USDC loan back: tokens for recipient(42), the loan's SOL less `relay_fee` for recipient(43)
+    fn repay_pair_ok(&mut self, key: &Keypair, relay_fee: u64) -> u64 {
+        let k = key.pubkey();
+        let (l, was) = (self.loan_account(&k), self.curve().tail.rewards);
+        let opened = self.lamports(&loan_of(&self.mint, &k));
+        let r = self.relayer.insecure_clone();
+        let (vault, sol) = (self.usdc(&pair_vault_of(&self.mint)), self.lamports(&r.pubkey()));
+        let m = self.ok(&[self.repay_pair_ix(l.owed, &k, relay_fee)], &[&r, key]);
+        assert_eq!(deposits(&m), vec![(l.tokens, owner(42)), (opened - relay_fee, owner(43))]);
+        let now = self.curve().tail.rewards;
+        assert_eq!((now.held, now.paid, now.staked, now.stakes), (was.held + l.owed, was.paid - l.owed, was.staked - l.tokens, was.stakes - 1));
+        assert_eq!((self.usdc(&pair_vault_of(&self.mint)), self.lamports(&r.pubkey())), (vault + l.owed, sol + relay_fee - 2 * SIG_FEE));
+        let ev = Repaid { mint: self.mint, key: k, tokens: l.tokens, amount: l.owed, fee: relay_fee, back: opened - relay_fee, pot: now.held, lent: now.paid, locked: now.staked, time: self.now() };
+        assert_eq!(events(&m), vec![ev.data()]);
+        self.out += relay_fee;
+        self.check_books();
+        l.owed
+    }
     fn payout_pair_ix(&self, key: &Pubkey, record: RingRecipient, next: [u8; 32], relay_fee: u64) -> Instruction {
         let metas = rings_curve::accounts::PayoutPair {
             payout: rings_curve::accounts::PayoutRing {
@@ -850,6 +918,22 @@ fn sol_instructions_refuse_pair_coins_and_pair_instructions_refuse_sol_coins() {
     e.mint = e.mints[0];
     e.fails(&[e.claim_creator_pair_ix(&creator_key.pubkey(), &r.pubkey(), recipient(9), 0)], &[&r, &creator_key], "NotCreator");
     e.check_books();
+    // loans: a pair coin's refuse the SOL ones, a SOL coin's the pair ones
+    e.mint = e.create_pair_launch(loans()).0;
+    let (got, lender) = (e.buy_pair_paying(5 * SOL), Keypair::new());
+    e.borrow_pair_ok(got / 2, &lender);
+    let other = Keypair::new();
+    e.borrow_fails(e.borrow_ix(got / 4, &other.pubkey(), 0), &other, "PairCoin");
+    e.fails(&[e.repay_ix(1, &lender.pubkey(), 0)], &[&r, &lender], "PairCoin");
+    e.relay_fee = 0;
+    e.mint = e.create_launch("Loans", "LEND", "", loans()).0;
+    let (got, lender) = (e.buy_paying(10 * SOL, REWARDS_FEE), Keypair::new());
+    let lent = e.borrow_ok(got / 2, &lender);
+    let usdc = e.token_account(&curve_of(&e.mint), &USDC, 0);
+    e.usdc_accounts.push(usdc);
+    e.borrow_fails(e.borrow_pair_ix(got / 4, &other.pubkey(), 0), &other, "NotPaired");
+    e.fails(&[e.repay_pair_ix(lent, &lender.pubkey(), 0)], &[&r, &lender], "NotPaired");
+    e.check_books();
 }
 
 #[test]
@@ -909,6 +993,53 @@ fn a_pair_floor_fills_in_usdc_and_hand_ins_pay_usdc() {
     e.mint = e.create_pair_launch(holders()).0;
     let got = e.buy_pair_paying(5 * SOL);
     e.relay_fails(e.hand_in_pair_ix(got / 2, 0, recipient(5)), "NoFloor");
+}
+
+#[test]
+fn a_pair_loans_pot_fills_in_usdc_lends_usdc_and_takes_exactly_that_back() {
+    let mut e = Env::paired(loans());
+    e.relay_fee = 10_000;
+    let a = e.buy_pair_paying(20 * SOL);
+    let b = e.buy_pair_paying(10 * SOL);
+    let mut last = (e.curve().tail.rewards.held, e.mint_account().supply);
+    let (one, two, r) = (Keypair::new(), Keypair::new(), e.relayer.insecure_clone());
+    let lent = e.borrow_pair_ok(a / 3, &one);
+    lending_held_up(&e, &mut last);
+    e.sell_pair_paying(b / 2);
+    lending_held_up(&e, &mut last);
+    // a unit short or over is refused, the loan's own SOL pays the relay fee
+    for amount in [lent - 1, lent + 1] {
+        e.fails(&[e.repay_pair_ix(amount, &one.pubkey(), 0)], &[&r, &one], "BadPayment");
+    }
+    e.fails(&[e.repay_pair_ix(lent, &one.pubkey(), MAX_RELAY_FEE + 1)], &[&r, &one], "BadRelayFee");
+    // paid in SOL, in the coin's own tokens or into another coin's pair vault
+    let (k, signed) = (one.pubkey(), repay_terms(&e.mint, &one.pubkey()));
+    e.fails(&[e.repay_pair_as_is(e.sol_payment(lent).signing(signed), &k, 0)], &[&r, &one], "BadPayment");
+    e.fails(&[e.repay_pair_as_is(e.token_payment(b / 4).signing(signed), &k, 0)], &[&r, &one], "TokensStayInRing");
+    let (mint, other) = (e.mint, e.create_pair_launch(holders()).0);
+    e.mint = mint;
+    let elsewhere = e.transfer(&[Leg::Tokens(lent, USDC, pair_vault_of(&other))], &notes()).signing(signed);
+    e.fails(&[e.repay_pair_as_is(elsewhere, &k, 0)], &[&r, &one], "TokensStayInRing");
+    // and a borrow's payment brings the coin's tokens, no USDC or SOL
+    let three = Keypair::new();
+    e.fund_loan(&three.pubkey(), e.loan_rent() + e.stake_fee);
+    let theirs = borrow_terms(&mint, &e.tree, e.stake_fee, &recipient(6), &three.pubkey());
+    let usdc = e.transfer(&[Leg::Tokens(1, USDC, pair_vault_of(&mint))], &notes()).signing(theirs);
+    e.borrow_fails(e.borrow_pair_as_is(usdc, &three.pubkey(), 0), &three, "TokensStayInRing");
+    e.borrow_fails(e.borrow_pair_as_is(e.sol_payment(SOL).signing(theirs), &three.pubkey(), 0), &three, "BadPayment");
+    e.check_books();
+    assert_eq!(e.repay_pair_ok(&one, 10_000), lent);
+    lending_held_up(&e, &mut last);
+    // in the pool too, the same tokens borrow more
+    e.buy_pair_paying(100 * SOL);
+    assert!(e.curve().bonded);
+    assert!(e.borrow_pair_ok(a / 3, &two) > lent);
+    lending_held_up(&e, &mut last);
+    e.repay_pair_ok(&two, 0);
+    // a pair coin without loans
+    e.mint = e.create_pair_launch(floor()).0;
+    let got = e.buy_pair_paying(5 * SOL);
+    e.borrow_fails(e.borrow_pair_ix(got / 2, &one.pubkey(), 0), &one, "NoLoans");
 }
 
 #[test]
@@ -1094,4 +1225,18 @@ fn pair_compute_units_leave_room_for_the_pool_and_a_real_swap() {
     );
     assert!(create < 170_000 && first < 260_000 && buy < 140_000 && sell < 145_000 && bond < 160_000);
     assert!(payout < 65_000 && unstake < 85_000 && hand_in < 95_000 && exit < 70_000);
+}
+
+#[test]
+fn pair_loans_compute_units_leave_room_for_the_pool() {
+    let mut e = Env::paired(loans());
+    e.relay_fee = 10_000;
+    let got = e.buy_pair_paying(20 * SOL);
+    let (r, key) = (e.relayer.insecure_clone(), Keypair::new_from_array([0x7d; 32]));
+    e.fund_loan(&key.pubkey(), e.loan_rent() + e.stake_fee);
+    let borrow = e.borrow_send(e.borrow_pair_ix(got / 4, &key.pubkey(), 0), &key).unwrap().compute_units_consumed;
+    let owed = e.loan_account(&key.pubkey()).owed;
+    let repay = e.ok(&[e.repay_pair_ix(owed, &key.pubkey(), 0)], &[&r, &key]).compute_units_consumed;
+    println!("pair compute units with the mocks: borrow {borrow}, repay {repay}");
+    assert!(borrow < 95_000 && repay < 100_000);
 }

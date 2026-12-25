@@ -9,12 +9,15 @@
 //!   out is the boost: 15 SOL buys and burns over the first 5 min, the rest goes to the platform.
 //! - floor coins (rising floor vow) keep their 0.7% as a floor under every token. `hand_in` pays 98% of a share of
 //!   it and burns the tokens, so the floor per token only goes up.
-//! - relayer only (ours or one `set_relayers` lists): create, create_and_buy, buy, sell, hand_in, stake. ours alone:
-//!   payout, refill. anyone: exit, boost, and unstake/claim_creator with the stake/creator key signing. upgrade
-//!   authority: set_relayer, set_relayers, init_ring, claim_fees, and close_curve on devnet builds.
-//! - tokens only leave the ring into the curve (sell, hand_in, stake) and no note gets made outside it. Proofs or
-//!   stake/creator keys fix where things pay out, the relayer cant redirect them. Public: reserves, metadata and
-//!   trade sizes.
+//! - loans coins (loans vow) keep it as a pot holders borrow from. `borrow` lends 98% of a share of it against
+//!   tokens locked in the curve, no deadline and no interest, `repay` brings the same back and unlocks them.
+//! - relayer only (ours or one `set_relayers` lists): create, create_and_buy, buy, sell, hand_in, stake, and
+//!   borrow/repay with the loan key signing. ours alone: payout, refill. anyone: exit, boost, and
+//!   unstake/claim_creator with the stake/creator key signing. upgrade authority: set_relayer, set_relayers,
+//!   init_ring, claim_fees, and close_curve on devnet builds.
+//! - tokens only leave the ring into the curve (sell, hand_in, stake, borrow) and no note gets made outside it.
+//!   Proofs or stake/creator/loan keys fix where things pay out, the relayer cant redirect them. Public: reserves,
+//!   metadata and trade sizes.
 //! - pair coins (USDC) run their curve in the pair coin, shape from its `PairConfig`. Trades still pay and get paid
 //!   in SOL, swapped through the one program the config names, and the payment signs the worst rate it takes.
 //!   Rewards, the floor and platform fees stay in the pair coin. The `*_pair` ixs are theirs, the SOL ones refuse them.
@@ -43,6 +46,7 @@ pub const EXIT_SEED: &[u8] = b"exit";
 pub const CONFIG_SEED: &[u8] = b"config";
 pub const METADATA_SEED: &[u8] = b"metadata";
 pub const STAKE_SEED: &[u8] = b"stake";
+pub const LOAN_SEED: &[u8] = b"loan";
 pub const PAIR_SEED: &[u8] = b"pair";
 /// signs pair swaps and owns nothing but the route's token accounts
 pub const ROUTE_SEED: &[u8] = b"route";
@@ -79,6 +83,8 @@ pub const CREATE_BUY_TERMS: &[u8] = b"rings-curve/create-buy";
 pub const CREATE_TERMS: &[u8] = b"rings-curve/create";
 pub const STAKE_TERMS: &[u8] = b"rings-curve/stake";
 pub const HAND_IN_TERMS: &[u8] = b"rings-curve/hand-in";
+pub const BORROW_TERMS: &[u8] = b"rings-curve/borrow";
+pub const REPAY_TERMS: &[u8] = b"rings-curve/repay";
 pub const BUY_PAIR_TERMS: &[u8] = b"rings-curve/buy-pair";
 pub const SELL_PAIR_TERMS: &[u8] = b"rings-curve/sell-pair";
 pub const CREATE_PAIR_TERMS: &[u8] = b"rings-curve/create-pair";
@@ -88,11 +94,13 @@ pub const RATE_ONE: u64 = 1_000_000_000;
 /// Domain tag for the payout record chain (`link`).
 pub const PAYOUT_LINK: &[u8] = b"rings-curve/payout";
 
-/// `Payee` kinds: no rewards, stakers, the creator's key, or the coin's own floor (see `hand_in`).
+/// `Payee` kinds: no rewards, stakers, the creator's key, the coin's own floor (see `hand_in`) or a pot its holders
+/// borrow from (see `borrow`).
 pub const NO_REWARDS: u8 = 0;
 pub const HOLDERS: u8 = 1;
 pub const CREATOR: u8 = 2;
 pub const FLOOR: u8 = 3;
+pub const LOANS: u8 = 4;
 /// 1 token
 pub const MIN_STAKE: u64 = 1_000_000;
 /// Relay fee cap on payout, refill and unstake.
@@ -156,8 +164,8 @@ impl AnchorDeserialize for Opening {
     }
 }
 
-/// Where the 0.7% rewards (plus an extra fee, and an opening fee's extra) go. `key` is only used for CREATOR, it signs the claims. FLOOR
-/// keeps them in the coin.
+/// Where the 0.7% rewards (plus an extra fee, and an opening fee's extra) go. `key` is only used for CREATOR, it
+/// signs the claims. FLOOR and LOANS keep them in the coin.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct Payee {
     pub kind: u8,
@@ -171,7 +179,7 @@ pub struct Payee {
 pub struct Launch {
     pub opening: Opening,
     pub payee: Payee,
-    /// on top of the 1.5%, all of it goes w/ the 0.7%. creator and floor coins only
+    /// on top of the 1.5%, all of it goes w/ the 0.7%. creator, floor and loans coins only
     pub extra_bps: u16,
 }
 
@@ -190,9 +198,9 @@ impl Launch {
         }
     }
 
-    /// whole percents upto EXTRA_MAX_BPS, to a creator key or a floor. holder coins never get one
+    /// whole percents upto EXTRA_MAX_BPS, to a creator key, a floor or a loans pot. holder coins never get one
     fn extra_ok(&self) -> bool {
-        self.extra_bps == 0 || (self.extra_bps % 100 == 0 && self.extra_bps <= math::EXTRA_MAX_BPS && matches!(self.payee.kind, CREATOR | FLOOR))
+        self.extra_bps == 0 || (self.extra_bps % 100 == 0 && self.extra_bps <= math::EXTRA_MAX_BPS && matches!(self.payee.kind, CREATOR | FLOOR | LOANS))
     }
 
     /// Creator key, if any. The create payment has to sign it.
@@ -229,7 +237,7 @@ impl AnchorDeserialize for Launch {
             return Ok(Launch { opening, ..Launch::default() });
         }
         let key = match kind[0] {
-            HOLDERS | FLOOR => Pubkey::default(),
+            HOLDERS | FLOOR | LOANS => Pubkey::default(),
             CREATOR => Pubkey::deserialize_reader(r)?,
             _ => return Err(ErrorKind::InvalidData.into()),
         };
@@ -247,7 +255,9 @@ impl AnchorDeserialize for Launch {
 /// Per coin rewards. `held` = reward lamports still in the SOL vault, counted seperate from `fees_owed`. Creator coins
 /// can claim all of it. Holder coins: an hour's take waits in `pot`, then streams out over the next hour to the
 /// `staked` tokens pro rata, `acc` = paid per token unit so far, x 2^64 (`math::Stream`). Floor coins: `held` is
-/// the floor itself, hand ins take out what they get (`paid`, `claims` counts them).
+/// the floor itself, hand ins take out what they get (`paid`, `claims` counts them). Loans coins: `held` is the pot,
+/// `paid` whats lent out and not back yet, `staked` the tokens locked under loans, `stakes` the open loans and
+/// `claims` every loan made.
 #[derive(AnchorSerialize, AnchorDeserialize, InitSpace, Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct Rewards {
     pub kind: u8,
@@ -270,6 +280,7 @@ impl Rewards {
             HOLDERS => Rewards { kind: HOLDERS, window_end: math::window_end(now), ..Rewards::default() },
             CREATOR => Rewards { kind: CREATOR, key: payee.key, ..Rewards::default() },
             FLOOR => Rewards { kind: FLOOR, ..Rewards::default() },
+            LOANS => Rewards { kind: LOANS, ..Rewards::default() },
             _ => Rewards::default(),
         }
     }
@@ -634,6 +645,42 @@ pub mod rings_curve {
         let floor = rewards.held;
         emit!(HandedIn { mint, tokens, sol: out, fee: relay_fee, floor, supply: supply - tokens, time: now });
         Ok(())
+    }
+
+    /// Loans coins only, curve or pool. Locks whatever `payment` lands in the curve's token account under the loan
+    /// `key` owns and lends 98% of their share of the pot (`math::loan`) into the ring for `to`. No deadline and no
+    /// interest, the same SOL back unlocks them (`repay`) and if it never comes they just stay locked. The holder
+    /// funds the loan pda with an exit first, at least rent + `relay_fee`, all of it comes back on repay but the fee.
+    /// Payment signs `to`, `key` and `relay_fee`, and `key` signs the tx so nobody else opens a loan on that SOL.
+    pub fn borrow<'info>(ctx: Context<'info, Borrow<'info>>, min_sol_out: u64, to: RingRecipient, relay_fee: u64, payment: Vec<u8>) -> Result<()> {
+        require!(!ctx.accounts.curve.paired(), CurveError::PairCoin);
+        let tokens = ctx.accounts.lock(relay_fee, &to, &payment, ctx.remaining_accounts)?;
+        let a = &ctx.accounts;
+        let r = a.curve.tail.rewards;
+        let sol = math::loan(r.held, r.paid, a.mint.supply, tokens).map_err(math_error)?;
+        require!(sol >= min_sol_out, CurveError::Slippage);
+        let mint = a.mint.key();
+        let before = a.sol_vault.lamports();
+        let from = Source::Sol { vault: a.sol_vault.to_account_info(), system: a.system_program.to_account_info(), pool_sol: a.pool_sol.to_account_info() };
+        ring_deposit(&a.pool_program, &a.tree, &a.ring_config, from, sol, &to, &[SOL_SEED, mint.as_ref(), &[a.curve.vault_bump]])?;
+        require!(Some(ctx.accounts.sol_vault.lamports()) == before.checked_sub(sol), CurveError::BadPayment);
+        let bump = ctx.bumps.loan;
+        ctx.accounts.open(tokens, sol, relay_fee, bump)
+    }
+
+    /// Pays a loan back, its key signs. `payment` brings exactly what it lent into the SOL vault, then the tokens go
+    /// back into the ring for `tokens_to` and the loan's lamports less `relay_fee` for `sol_to`. `spl_bump` = bump of
+    /// the pool's vault for this mint. Payment signs the loan's key so it can't pay for anything else.
+    pub fn repay<'info>(ctx: Context<'info, Repay<'info>>, tokens_to: RingRecipient, sol_to: RingRecipient, spl_bump: u8, relay_fee: u64, payment: Vec<u8>) -> Result<()> {
+        require!(!ctx.accounts.curve.paired(), CurveError::PairCoin);
+        ctx.accounts.check(relay_fee, &payment)?;
+        let a = &ctx.accounts;
+        let (sol_before, tokens_before) = (a.sol_vault.lamports(), a.token_vault.amount);
+        ring_call(&a.pool_program, ctx.remaining_accounts, &payment, None)?;
+        ctx.accounts.token_vault.reload()?;
+        let a = &ctx.accounts;
+        require!(a.token_vault.amount == tokens_before && a.sol_vault.lamports().checked_sub(sol_before) == Some(a.loan.owed), CurveError::BadPayment);
+        ctx.accounts.close(&tokens_to, &sol_to, spl_bump, relay_fee)
     }
 
     /// SOL out of the ring to `to`. `payment` withdraws into `to`'s exit vault, so the proof itself names the wallet.
@@ -1216,6 +1263,59 @@ pub mod rings_curve {
         let floor = rewards.held;
         emit!(HandedIn { mint, tokens, sol: out, fee: relay_fee, floor, supply: supply - tokens, time: now });
         Ok(())
+    }
+
+    /// `borrow` for a pair coin: the pot and so the loan are in the pair coin, the relay fee is still SOL from the
+    /// loan pda.
+    pub fn borrow_pair<'info>(ctx: Context<'info, BorrowPair<'info>>, min_out: u64, to: RingRecipient, relay_fee: u64, payment: Vec<u8>) -> Result<()> {
+        let tokens = ctx.accounts.borrow.lock(relay_fee, &to, &payment, ctx.remaining_accounts)?;
+        let a = &ctx.accounts;
+        let b = &a.borrow;
+        let r = b.curve.tail.rewards;
+        let amount = math::loan(r.held, r.paid, b.mint.supply, tokens).map_err(math_error)?;
+        require!(amount >= min_out, CurveError::Slippage);
+        let mint = b.mint.key();
+        let before = a.pair_vault.amount;
+        let from = Source::Tokens {
+            bump: a.pair.pool_bump,
+            curve: b.curve.to_account_info(),
+            token_program: b.token_program.to_account_info(),
+            mint: a.pair_mint.to_account_info(),
+            vault: a.pair_vault.to_account_info(),
+            pool_tokens: a.pool_pair.to_account_info(),
+        };
+        ring_deposit(&b.pool_program, &b.tree, &b.ring_config, from, amount, &to, &[CURVE_SEED, mint.as_ref(), &[b.curve.bump]])?;
+        ctx.accounts.pair_vault.reload()?;
+        require!(Some(ctx.accounts.pair_vault.amount) == before.checked_sub(amount), CurveError::BadPayment);
+        let bump = ctx.bumps.borrow.loan;
+        ctx.accounts.borrow.open(tokens, amount, relay_fee, bump)
+    }
+
+    /// `repay` for a pair coin, `payment` brings the pair coin back into the pair vault. The loan's lamports and the
+    /// relay fee stay SOL.
+    pub fn repay_pair<'info>(
+        ctx: Context<'info, RepayPair<'info>>,
+        tokens_to: RingRecipient,
+        sol_to: RingRecipient,
+        spl_bump: u8,
+        relay_fee: u64,
+        payment: Vec<u8>,
+    ) -> Result<()> {
+        ctx.accounts.repay.check(relay_fee, &payment)?;
+        let a = &ctx.accounts;
+        let r = &a.repay;
+        let (sol_before, tokens_before, pair_before) = (r.sol_vault.lamports(), r.token_vault.amount, a.pair_vault.amount);
+        ring_call(&r.pool_program, ctx.remaining_accounts, &payment, Some(a.pair_vault.key()))?;
+        ctx.accounts.repay.token_vault.reload()?;
+        ctx.accounts.pair_vault.reload()?;
+        let a = &ctx.accounts;
+        require!(
+            a.repay.token_vault.amount == tokens_before
+                && a.repay.sol_vault.lamports() == sol_before
+                && a.pair_vault.amount.checked_sub(pair_before) == Some(a.repay.loan.owed),
+            CurveError::BadPayment
+        );
+        ctx.accounts.repay.close(&tokens_to, &sol_to, spl_bump, relay_fee)
     }
 
     /// `payout` for a pair coin's stake. Earnings are in the pair coin, so is `relay_fee` (under the pair's cap) and
@@ -2250,6 +2350,177 @@ pub struct HandIn<'info> {
     pub relayer: Signer<'info>,
 }
 
+/// remaining_accounts: the holder's ring transfer, pool order.
+#[derive(Accounts)]
+pub struct Borrow<'info> {
+    #[account(mut, seeds = [CURVE_SEED, mint.key().as_ref()], bump = curve.bump, has_one = mint)]
+    pub curve: Box<Account<'info, Curve>>,
+    pub mint: Box<Account<'info, Mint>>,
+    #[account(mut, seeds = [SOL_SEED, mint.key().as_ref()], bump = curve.vault_bump)]
+    pub sol_vault: SystemAccount<'info>,
+    #[account(mut, associated_token::mint = mint, associated_token::authority = curve, associated_token::token_program = token_program)]
+    pub token_vault: Box<Account<'info, TokenAccount>>,
+    /// already funded by the holder through an exit, that covers the rent
+    #[account(init, payer = relayer, space = 8 + Loan::INIT_SPACE, seeds = [LOAN_SEED, mint.key().as_ref(), key.key().as_ref()], bump)]
+    pub loan: Box<Account<'info, Loan>>,
+    /// the loan's key
+    pub key: Signer<'info>,
+    /// CHECK: deposit tree, pool checks it
+    #[account(mut)]
+    pub tree: UncheckedAccount<'info>,
+    /// CHECK: pool's SOL vault, pool checks it
+    #[account(mut)]
+    pub pool_sol: UncheckedAccount<'info>,
+    /// CHECK: address checked
+    #[account(address = RING_CONFIG)]
+    pub ring_config: UncheckedAccount<'info>,
+    /// CHECK: address checked
+    #[account(address = POOL_PROGRAM)]
+    pub pool_program: UncheckedAccount<'info>,
+    pub token_program: Program<'info, Token>,
+    pub system_program: Program<'info, System>,
+    #[account(seeds = [CONFIG_SEED], bump = config.bump)]
+    pub config: Box<Account<'info, Config>>,
+    /// pays the tx, gets the relay fee out of the loan pda
+    #[account(mut, constraint = config.trusts(&relayer.key()) @ CurveError::NotRelayer)]
+    pub relayer: Signer<'info>,
+}
+
+impl<'info> Borrow<'info> {
+    /// Checks a borrow and runs its payment, returns the tokens it locked.
+    fn lock(&mut self, relay_fee: u64, to: &RingRecipient, payment: &[u8], ring: &[AccountInfo<'info>]) -> Result<u64> {
+        require!(payment.first() == Some(&RING_TRANSACT), CurveError::BadPayment);
+        require!(self.curve.tail.rewards.kind == LOANS, CurveError::NoLoans);
+        require!(relay_fee > 0 && relay_fee <= MAX_RELAY_FEE, CurveError::BadRelayFee);
+        // the holder pays the pda's rent like for a stake, relay_fee > 0 is what makes this catch a short one
+        let rent = Rent::get()?.minimum_balance(8 + Loan::INIT_SPACE);
+        require!(self.loan.to_account_info().lamports() >= rent + relay_fee, CurveError::Unfunded);
+        check_terms(BORROW_TERMS, (self.mint.key(), self.tree.key(), relay_fee, to, self.key.key()), payment)?;
+        let sol_before = self.sol_vault.lamports();
+        let tokens_before = self.token_vault.amount;
+        ring_call(&self.pool_program, ring, payment, Some(self.token_vault.key()))?;
+        require!(self.sol_vault.lamports() == sol_before, CurveError::BadPayment);
+        self.token_vault.reload()?;
+        let tokens = self.token_vault.amount.checked_sub(tokens_before).ok_or(CurveError::BadPayment)?;
+        require!(tokens > 0, CurveError::BadPayment);
+        Ok(tokens)
+    }
+
+    /// Writes the loan down once `amount` went out, the relay fee comes out of the loan pda.
+    fn open(&mut self, tokens: u64, amount: u64, relay_fee: u64, bump: u8) -> Result<()> {
+        self.loan.to_account_info().sub_lamports(relay_fee)?;
+        self.relayer.add_lamports(relay_fee)?;
+        let now = Clock::get()?.unix_timestamp;
+        let (mint, key) = (self.mint.key(), self.key.key());
+        let r = &mut self.curve.tail.rewards;
+        r.held = r.held.checked_sub(amount).ok_or(CurveError::Overflow)?;
+        r.paid = r.paid.checked_add(amount).ok_or(CurveError::Overflow)?;
+        r.staked = r.staked.checked_add(tokens).ok_or(CurveError::Overflow)?;
+        r.stakes = r.stakes.saturating_add(1);
+        r.claims = r.claims.saturating_add(1);
+        let (pot, lent, locked) = (r.held, r.paid, r.staked);
+        self.loan.set_inner(Loan { mint, key, tokens, owed: amount, created_at: now, bump });
+        emit!(Borrowed { mint, key, tokens, amount, fee: relay_fee, pot, lent, locked, time: now });
+        Ok(())
+    }
+}
+
+/// The loan's key signs, a relayer the config trusts sends it. remaining_accounts: the holder's ring transfer, pool
+/// order.
+#[derive(Accounts)]
+pub struct Repay<'info> {
+    #[account(mut, seeds = [CURVE_SEED, mint.key().as_ref()], bump = curve.bump, has_one = mint)]
+    pub curve: Box<Account<'info, Curve>>,
+    pub mint: Box<Account<'info, Mint>>,
+    #[account(mut, seeds = [SOL_SEED, mint.key().as_ref()], bump = curve.vault_bump)]
+    pub sol_vault: SystemAccount<'info>,
+    #[account(mut, associated_token::mint = mint, associated_token::authority = curve, associated_token::token_program = token_program)]
+    pub token_vault: Box<Account<'info, TokenAccount>>,
+    #[account(mut, seeds = [LOAN_SEED, mint.key().as_ref(), key.key().as_ref()], bump = loan.bump)]
+    pub loan: Box<Account<'info, Loan>>,
+    /// the loan's key
+    pub key: Signer<'info>,
+    /// CHECK: deposit tree, pool checks it
+    #[account(mut)]
+    pub tree: UncheckedAccount<'info>,
+    /// CHECK: pool's SOL vault, pool checks it
+    #[account(mut)]
+    pub pool_sol: UncheckedAccount<'info>,
+    /// CHECK: pool's vault for this mint, pool checks it
+    #[account(mut)]
+    pub pool_tokens: UncheckedAccount<'info>,
+    /// CHECK: address checked
+    #[account(address = RING_CONFIG)]
+    pub ring_config: UncheckedAccount<'info>,
+    /// CHECK: address checked
+    #[account(address = POOL_PROGRAM)]
+    pub pool_program: UncheckedAccount<'info>,
+    pub token_program: Program<'info, Token>,
+    pub system_program: Program<'info, System>,
+    #[account(seeds = [CONFIG_SEED], bump = config.bump)]
+    pub config: Box<Account<'info, Config>>,
+    /// pays the tx, gets the relay fee out of the loan's lamports
+    #[account(mut, constraint = config.trusts(&relayer.key()) @ CurveError::NotRelayer)]
+    pub relayer: Signer<'info>,
+}
+
+impl<'info> Repay<'info> {
+    fn check(&self, relay_fee: u64, payment: &[u8]) -> Result<()> {
+        require!(payment.first() == Some(&RING_TRANSACT), CurveError::BadPayment);
+        require!(relay_fee <= MAX_RELAY_FEE, CurveError::BadRelayFee);
+        check_terms(REPAY_TERMS, (self.mint.key(), self.loan.key), payment)
+    }
+
+    /// Ends the loan once its payment is in. The pda's lamports go through the SOL vault (a real transfer, same as
+    /// unstake) and back into the ring next to the tokens.
+    fn close(&mut self, tokens_to: &RingRecipient, sol_to: &RingRecipient, spl_bump: u8, relay_fee: u64) -> Result<()> {
+        let (mint, key, tokens, owed, bump) = (self.mint.key(), self.loan.key, self.loan.tokens, self.loan.owed, self.loan.bump);
+        let loan_info = self.loan.to_account_info();
+        let lamports = loan_info.lamports();
+        let back = lamports.checked_sub(relay_fee).ok_or(CurveError::BadRelayFee)?;
+        loan_info.resize(0)?;
+        loan_info.assign(&system_program::ID);
+        system_program::transfer(
+            CpiContext::new_with_signer(
+                self.system_program.key(),
+                system_program::Transfer { from: loan_info, to: self.sol_vault.to_account_info() },
+                &[&[LOAN_SEED, mint.as_ref(), key.as_ref(), &[bump]]],
+            ),
+            lamports,
+        )?;
+        let tokens_before = self.token_vault.amount;
+        let sol_before = self.sol_vault.lamports();
+        let from = Source::Tokens {
+            bump: spl_bump,
+            curve: self.curve.to_account_info(),
+            token_program: self.token_program.to_account_info(),
+            mint: self.mint.to_account_info(),
+            vault: self.token_vault.to_account_info(),
+            pool_tokens: self.pool_tokens.to_account_info(),
+        };
+        ring_deposit(&self.pool_program, &self.tree, &self.ring_config, from, tokens, tokens_to, &[CURVE_SEED, mint.as_ref(), &[self.curve.bump]])?;
+        if back > 0 {
+            let from = Source::Sol { vault: self.sol_vault.to_account_info(), system: self.system_program.to_account_info(), pool_sol: self.pool_sol.to_account_info() };
+            ring_deposit(&self.pool_program, &self.tree, &self.ring_config, from, back, sol_to, &[SOL_SEED, mint.as_ref(), &[self.curve.vault_bump]])?;
+        }
+        vault_pay(&self.system_program, &self.sol_vault, &self.relayer, &mint, self.curve.vault_bump, relay_fee)?;
+        self.token_vault.reload()?;
+        require!(
+            Some(self.token_vault.amount) == tokens_before.checked_sub(tokens) && Some(self.sol_vault.lamports()) == sol_before.checked_sub(lamports),
+            CurveError::BadPayment
+        );
+        let now = Clock::get()?.unix_timestamp;
+        let r = &mut self.curve.tail.rewards;
+        r.held = r.held.checked_add(owed).ok_or(CurveError::Overflow)?;
+        r.paid = r.paid.checked_sub(owed).ok_or(CurveError::Overflow)?;
+        r.staked = r.staked.checked_sub(tokens).ok_or(CurveError::Overflow)?;
+        r.stakes = r.stakes.saturating_sub(1);
+        let (pot, lent, locked) = (r.held, r.paid, r.staked);
+        emit!(Repaid { mint, key, tokens, amount: owed, fee: relay_fee, back, pot, lent, locked, time: now });
+        Ok(())
+    }
+}
+
 /// remaining_accounts: `payment`'s accounts, pool order.
 #[derive(Accounts)]
 pub struct ExitRing<'info> {
@@ -2591,6 +2862,31 @@ pub struct HandInPair<'info> {
     pub relayer_pair: Box<Account<'info, TokenAccount>>,
 }
 
+/// Borrow + the pair. remaining_accounts: the holder's ring transfer, pool order.
+#[derive(Accounts)]
+pub struct BorrowPair<'info> {
+    pub borrow: Borrow<'info>,
+    #[account(seeds = [PAIR_SEED, pair_mint.key().as_ref()], bump = pair.bump, constraint = borrow.curve.tail.pair.mint == pair_mint.key() @ CurveError::NotPaired)]
+    pub pair: Box<Account<'info, PairConfig>>,
+    pub pair_mint: Box<Account<'info, Mint>>,
+    #[account(mut, associated_token::mint = pair_mint, associated_token::authority = borrow.curve, associated_token::token_program = borrow.token_program)]
+    pub pair_vault: Box<Account<'info, TokenAccount>>,
+    /// CHECK: pool's vault for the pair mint, pool checks it
+    #[account(mut)]
+    pub pool_pair: UncheckedAccount<'info>,
+}
+
+/// Repay + the pair. remaining_accounts: the holder's ring transfer, pool order.
+#[derive(Accounts)]
+pub struct RepayPair<'info> {
+    pub repay: Repay<'info>,
+    #[account(seeds = [PAIR_SEED, pair_mint.key().as_ref()], bump = pair.bump, constraint = repay.curve.tail.pair.mint == pair_mint.key() @ CurveError::NotPaired)]
+    pub pair: Box<Account<'info, PairConfig>>,
+    pub pair_mint: Box<Account<'info, Mint>>,
+    #[account(mut, associated_token::mint = pair_mint, associated_token::authority = repay.curve, associated_token::token_program = repay.token_program)]
+    pub pair_vault: Box<Account<'info, TokenAccount>>,
+}
+
 #[derive(Accounts)]
 pub struct PayoutPair<'info> {
     pub payout: PayoutRing<'info>,
@@ -2906,6 +3202,19 @@ impl Stake {
     }
 }
 
+/// Loan pda at ["loan", mint, key]. `tokens` sit locked in the curve's token account untill `owed` (lamports, or
+/// the pair coin on pair coins) comes back, whenever that is. Its own lamports are the holder's, back on repay.
+#[account]
+#[derive(InitSpace)]
+pub struct Loan {
+    pub mint: Pubkey,
+    pub key: Pubkey,
+    pub tokens: u64,
+    pub owed: u64,
+    pub created_at: i64,
+    pub bump: u8,
+}
+
 #[event]
 pub struct RelayerSet {
     pub relayer: Pubkey,
@@ -3023,6 +3332,37 @@ pub struct HandedIn {
     pub fee: u64,
     pub floor: u64,
     pub supply: u64,
+    pub time: i64,
+}
+
+/// `tokens` locked under `key`'s loan for `amount` into the ring (the pair coin on pair coins), `fee` in SOL to the
+/// relayer. `pot`, `lent` and `locked` are the coin's after it.
+#[event]
+pub struct Borrowed {
+    pub mint: Pubkey,
+    pub key: Pubkey,
+    pub tokens: u64,
+    pub amount: u64,
+    pub fee: u64,
+    pub pot: u64,
+    pub lent: u64,
+    pub locked: u64,
+    pub time: i64,
+}
+
+/// `amount` back into the pot, `tokens` unlocked into the ring and `back` (the loan's lamports less `fee`) with
+/// them. The rest like Borrowed.
+#[event]
+pub struct Repaid {
+    pub mint: Pubkey,
+    pub key: Pubkey,
+    pub tokens: u64,
+    pub amount: u64,
+    pub fee: u64,
+    pub back: u64,
+    pub pot: u64,
+    pub lent: u64,
+    pub locked: u64,
     pub time: i64,
 }
 
@@ -3147,7 +3487,7 @@ pub enum CurveError {
     PaidThisHour,
     #[msg("Less earned than a payout sends")]
     TooLittle,
-    #[msg("Tokens are staked on this coin")]
+    #[msg("Tokens are staked or locked under a loan on this coin")]
     StakesOpen,
     #[msg("A stake opens on its holder's SOL, sent to its address first")]
     Unfunded,
@@ -3157,9 +3497,9 @@ pub enum CurveError {
     CalledByProgram,
     #[msg("This coin has no floor")]
     NoFloor,
-    #[msg("Only a coin with rewards or a floor can have an opening fee")]
+    #[msg("Only a coin with rewards, a floor or loans can have an opening fee")]
     OpeningNeedsPayee,
-    #[msg("An extra fee is 1, 2 or 3% and only on a coin whose fees go to a creator or its floor")]
+    #[msg("An extra fee is 1, 2 or 3% and only on a coin whose fees go to a creator, its floor or its loans")]
     BadExtraFee,
     #[msg("This coin trades in its pair coin, use the pair instructions")]
     PairCoin,
@@ -3173,4 +3513,6 @@ pub enum CurveError {
     BadPair,
     #[msg("The config lists 16 other relayers at most")]
     TooManyRelayers,
+    #[msg("This coin has no loans")]
+    NoLoans,
 }

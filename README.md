@@ -4,6 +4,9 @@ Solana program for Rings Curve. Every coin gets its own constant product bonding
 market cap, and once the curve sells out the coin keeps trading as a pool on the same reserves. A coin can also run
 its curve in USDC. People still pay and get SOL, the program swaps for them in the same instruction.
 
+A loans coin keeps its 0.7% as a pot its holders borrow from. `borrow` lends 98% of a share of it against tokens
+locked in the curve, with no deadline and no interest, and `repay` brings the same back and unlocks them.
+
 Trades only happen inside the program's ring in Helius's shielded pool. A relayer sends them for the trader (ours, or
 one the upgrade authority adds to the list), so the trader's wallet never shows up in a trade.
 
