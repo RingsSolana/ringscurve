@@ -746,11 +746,11 @@ pub mod rings_curve {
         Ok(())
     }
 
-    /// Stake the tokens `payment` pulls out of the ring (only on coins that pay stakers). `key` owns the stake, `head`
-    /// is the hash of its payout record chain (see `link`). The holder pre-funds the stake pda with an exit, at least
-    /// rent + `relay_fee`, extra is refill float. All but the fee comes back on unstake.
+    /// Stake the tokens `payment` pulls out of the ring (only on coins that pay stakers). `key` signs and owns the
+    /// stake, `head` is the hash of its payout record chain (see `link`). The holder pre-funds the stake pda with an
+    /// exit, at least rent + `relay_fee`, extra is refill float. All but the fee comes back on unstake.
     /// Payment signs `key`, `head` and `relay_fee`.
-    pub fn stake<'info>(ctx: Context<'info, StakeRing<'info>>, key: Pubkey, head: [u8; 32], relay_fee: u64, payment: Vec<u8>) -> Result<()> {
+    pub fn stake<'info>(ctx: Context<'info, StakeRing<'info>>, head: [u8; 32], relay_fee: u64, payment: Vec<u8>) -> Result<()> {
         require!(payment.first() == Some(&RING_TRANSACT), CurveError::BadPayment);
         require!(ctx.accounts.curve.tail.rewards.kind == HOLDERS, CurveError::NotForHolders);
         require!(relay_fee > 0 && relay_fee <= MAX_RELAY_FEE, CurveError::BadRelayFee);
@@ -759,7 +759,7 @@ pub mod rings_curve {
         let rent = Rent::get()?.minimum_balance(8 + Stake::INIT_SPACE);
         let stake_info = ctx.accounts.stake.to_account_info();
         require!(stake_info.lamports() >= rent + relay_fee, CurveError::Unfunded);
-        let mint = ctx.accounts.mint.key();
+        let (mint, key) = (ctx.accounts.mint.key(), ctx.accounts.key.key());
         check_terms(STAKE_TERMS, (mint, relay_fee, key, head), &payment)?;
         let tokens_before = ctx.accounts.token_vault.amount;
         let into = ctx.accounts.token_vault.key();
@@ -2553,7 +2553,6 @@ pub struct BoostPool<'info> {
 
 /// remaining_accounts: the holder's ring transfer, pool order.
 #[derive(Accounts)]
-#[instruction(key: Pubkey)]
 pub struct StakeRing<'info> {
     #[account(mut, seeds = [CURVE_SEED, mint.key().as_ref()], bump = curve.bump, has_one = mint)]
     pub curve: Box<Account<'info, Curve>>,
@@ -2561,8 +2560,10 @@ pub struct StakeRing<'info> {
     #[account(mut, associated_token::mint = mint, associated_token::authority = curve, associated_token::token_program = token_program)]
     pub token_vault: Box<Account<'info, TokenAccount>>,
     /// already funded by the holder through an exit, that covers the rent
-    #[account(init, payer = relayer, space = 8 + Stake::INIT_SPACE, seeds = [STAKE_SEED, mint.key().as_ref(), key.as_ref()], bump)]
+    #[account(init, payer = relayer, space = 8 + Stake::INIT_SPACE, seeds = [STAKE_SEED, mint.key().as_ref(), key.key().as_ref()], bump)]
     pub stake: Box<Account<'info, Stake>>,
+    /// the stake's key
+    pub key: Signer<'info>,
     /// CHECK: address checked
     #[account(address = POOL_PROGRAM)]
     pub pool_program: UncheckedAccount<'info>,
@@ -2969,7 +2970,8 @@ pub struct ExitPair<'info> {
     /// pass-through: the sender opens it before this ix, it closes in it
     #[account(mut, associated_token::mint = pair_mint, associated_token::authority = exit_vault, associated_token::token_program = token_program)]
     pub exit_tokens: Box<Account<'info, TokenAccount>>,
-    #[account(mut, token::mint = pair_mint, token::authority = to)]
+    /// relayer_tokens itself when `to` is the relayer: a top-up from a Rings balance exits to it
+    #[account(mut, dup, token::mint = pair_mint, token::authority = to)]
     pub to_tokens: Box<Account<'info, TokenAccount>>,
     #[account(mut, token::mint = pair_mint, token::authority = relayer)]
     pub relayer_tokens: Box<Account<'info, TokenAccount>>,

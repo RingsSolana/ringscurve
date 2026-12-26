@@ -977,6 +977,7 @@ impl Env {
             mint: self.mint,
             token_vault: token_vault_of(&self.mint),
             stake: stake_of(&self.mint, key),
+            key: *key,
             pool_program: POOL_PROGRAM,
             token_program: SPL_TOKEN,
             system_program: Pubkey::default(),
@@ -985,7 +986,7 @@ impl Env {
         }
         .to_account_metas(None);
         metas.extend(p.accounts);
-        let data = rings_curve::instruction::Stake { key: *key, head, relay_fee: self.stake_fee, payment: p.data }.data();
+        let data = rings_curve::instruction::Stake { head, relay_fee: self.stake_fee, payment: p.data }.data();
         Instruction::new_with_bytes(rings_curve::ID, &data, metas)
     }
     fn stake_ix(&self, tokens: u64, key: &Pubkey, head: [u8; 32]) -> Instruction {
@@ -994,19 +995,20 @@ impl Env {
     }
     /// stakes `tokens` w/ payouts to `records`, opened on ring SOL (rent + stake_keeps + fee).
     /// Relayer gets the fee and puts up nothing
-    fn stake_ok(&mut self, tokens: u64, key: &Pubkey, records: &[RingRecipient]) -> TransactionMetadata {
-        self.fund_stake(key, self.stake_rent() + self.stake_keeps + self.stake_fee);
+    fn stake_ok(&mut self, tokens: u64, key: &Keypair, records: &[RingRecipient]) -> TransactionMetadata {
+        let k = key.pubkey();
+        self.fund_stake(&k, self.stake_rent() + self.stake_keeps + self.stake_fee);
         let (c, ring) = (self.curve(), self.ring_tokens());
         let r = self.relayer.pubkey();
         let relayer_before = self.lamports(&r);
-        let m = self.relay_ok(self.stake_ix(tokens, key, chain(records)[0]));
-        let (s, after) = (self.stake_account(key), self.curve().tail.rewards);
-        assert_eq!((s.mint, s.key, s.tokens, s.owed, s.fee_due, s.payouts, s.head), (self.mint, *key, tokens, 0, 0, 0, chain(records)[0]));
+        let m = self.keyed(self.stake_ix(tokens, &k, chain(records)[0]), key).unwrap_or_else(|e| panic!("transaction failed: {e}"));
+        let (s, after) = (self.stake_account(&k), self.curve().tail.rewards);
+        assert_eq!((s.mint, s.key, s.tokens, s.owed, s.fee_due, s.payouts, s.head), (self.mint, k, tokens, 0, 0, 0, chain(records)[0]));
         assert_eq!((s.acc, s.created_at, s.paid_window), (after.acc, self.now(), 0));
         assert_eq!((after.staked, after.stakes, self.ring_tokens()), (c.tail.rewards.staked + tokens, c.tail.rewards.stakes + 1, ring - tokens));
-        assert_eq!(self.stake_spare(key), self.stake_keeps);
-        assert_eq!(self.lamports(&r), relayer_before + self.stake_fee - SIG_FEE);
-        assert_eq!(events(&m), vec![StakeEvent { mint: self.mint, key: *key, tokens, staked: after.staked, time: self.now() }.data()]);
+        assert_eq!(self.stake_spare(&k), self.stake_keeps);
+        assert_eq!(self.lamports(&r), relayer_before + self.stake_fee - 2 * SIG_FEE);
+        assert_eq!(events(&m), vec![StakeEvent { mint: self.mint, key: k, tokens, staked: after.staked, time: self.now() }.data()]);
         self.out += self.stake_fee;
         self.check_books();
         m
@@ -1208,13 +1210,13 @@ impl Env {
         let p = self.token_payment(tokens).signing(borrow_terms(&self.mint, &self.tree, self.stake_fee, &recipient(6), key));
         self.borrow_as_is(p, key, min_sol_out, recipient(6))
     }
-    /// a borrow its key signs, sent by the relayer
-    fn borrow_send(&mut self, ix: Instruction, key: &Keypair) -> Result<TransactionMetadata, String> {
+    /// a stake or borrow its key signs, sent by the relayer
+    fn keyed(&mut self, ix: Instruction, key: &Keypair) -> Result<TransactionMetadata, String> {
         let r = self.relayer.insecure_clone();
         self.send(&[ix], &[&r, key])
     }
-    fn borrow_fails(&mut self, ix: Instruction, key: &Keypair, needle: &str) {
-        refused(self.borrow_send(ix, key), needle)
+    fn keyed_fails(&mut self, ix: Instruction, key: &Keypair, needle: &str) {
+        refused(self.keyed(ix, key), needle)
     }
     /// locks `tokens` under key's loan, opened on ring SOL (rent + fee), and lends recipient(6) 98% of their share of
     /// pot + lent, all of it out of the pot. Relayer gets the fee and puts up nothing. Returns the loan
@@ -1227,7 +1229,7 @@ impl Env {
         let sol = math::loan(was.held, was.paid, supply, tokens).unwrap();
         let r = self.relayer.pubkey();
         let relayer_before = self.lamports(&r);
-        let m = self.borrow_send(self.borrow_ix(tokens, &k, sol), key).unwrap_or_else(|e| panic!("transaction failed: {e}"));
+        let m = self.keyed(self.borrow_ix(tokens, &k, sol), key).unwrap_or_else(|e| panic!("transaction failed: {e}"));
         assert_eq!(deposits(&m), vec![(sol, owner(6))]);
         let (after, l) = (self.curve(), self.loan_account(&k));
         let now = after.tail.rewards;
@@ -1545,7 +1547,7 @@ fn a_listed_relayer_stakes_hands_in_and_lends_but_payouts_and_refills_stay_with_
     let other = e.relayer.insecure_clone();
     let (key, recs) = (Keypair::new(), records(50, 2));
     let k = key.pubkey();
-    e.stake_ok(got / 2, &k, &recs);
+    e.stake_ok(got / 2, &key, &recs);
     e.clock(START + 2 * HOUR);
     let heads = chain(&recs);
     e.relay_fails(e.payout_ix(&k, recs[0].clone(), heads[1], 0), "NotRelayer");
@@ -2846,20 +2848,21 @@ fn a_stake_takes_tokens_from_the_ring_on_a_holders_coin_only() {
     let mut e = Env::new();
     let plain = e.mint;
     let creators = e.create_launch("Creator", "CRT", "", creator(Pubkey::new_unique())).0;
-    let key = Pubkey::new_unique();
+    let holder = Keypair::new();
+    let key = holder.pubkey();
     let head = chain(&records(20, 3))[0];
     for mint in [plain, creators] {
         e.mint = mint;
         e.relay_ok(e.buy_ix(SOL, 0, recipient(1), None));
-        e.relay_fails(e.stake_ix(MIN_STAKE, &key, head), "NotForHolders");
+        e.keyed_fails(e.stake_ix(MIN_STAKE, &key, head), &holder, "NotForHolders");
     }
     e.mint = e.create_launch("Holders", "HLD", "", holders()).0;
     e.buy_paying(SOL, REWARDS_FEE);
     // the holder's SOL has to open it: nothing sent ahead, or 1 short of rent + fee, is refused
     let (mint, fee, rent) = (e.mint, e.stake_fee, e.stake_rent());
-    e.relay_fails(e.stake_ix(MIN_STAKE, &key, head), "Unfunded");
+    e.keyed_fails(e.stake_ix(MIN_STAKE, &key, head), &holder, "Unfunded");
     e.fund_stake(&key, rent + fee - 1);
-    e.relay_fails(e.stake_ix(MIN_STAKE, &key, head), "Unfunded");
+    e.keyed_fails(e.stake_ix(MIN_STAKE, &key, head), &holder, "Unfunded");
     e.fund_stake(&key, 1);
     // the payment signs the mint, relay fee, key and the records head
     for t in [
@@ -2869,39 +2872,48 @@ fn a_stake_takes_tokens_from_the_ring_on_a_holders_coin_only() {
         stake_terms(&mint, fee, &key, &[2; 32]),
         terms(SELL_TERMS, &mint, &e.tree, fee, &recipient(1), None),
     ] {
-        e.relay_fails(e.stake_as_is(e.token_payment(MIN_STAKE).signing(t), &key, head), "TermsNotSigned");
+        e.keyed_fails(e.stake_as_is(e.token_payment(MIN_STAKE).signing(t), &key, head), &holder, "TermsNotSigned");
     }
-    e.relay_fails(e.stake_as_is(e.token_payment(MIN_STAKE), &key, head), "TermsNotSigned");
+    e.keyed_fails(e.stake_as_is(e.token_payment(MIN_STAKE), &key, head), &holder, "TermsNotSigned");
     // a ring transfer of 1 whole token or more, into the curve's token acct and nowhere else
     let mut p = e.token_payment(MIN_STAKE).signing(stake_terms(&mint, fee, &key, &head));
     p.data[0] = RING_DEPOSIT;
-    e.relay_fails(e.stake_as_is(p, &key, head), "BadPayment");
-    e.relay_fails(e.stake_ix(MIN_STAKE - 1, &key, head), "TooSmall");
-    e.relay_fails(e.stake_as_is(e.sol_payment(SOL).signing(stake_terms(&mint, fee, &key, &head)), &key, head), "TooSmall");
+    e.keyed_fails(e.stake_as_is(p, &key, head), &holder, "BadPayment");
+    e.keyed_fails(e.stake_ix(MIN_STAKE - 1, &key, head), &holder, "TooSmall");
+    e.keyed_fails(e.stake_as_is(e.sol_payment(SOL).signing(stake_terms(&mint, fee, &key, &head)), &key, head), &holder, "TooSmall");
     let elsewhere = e.token_account(&Pubkey::new_unique(), &mint, 0);
     let p = e.transfer(&[Leg::Tokens(MIN_STAKE, mint, elsewhere)], &notes()).signing(stake_terms(&mint, fee, &key, &head));
-    e.relay_fails(e.stake_as_is(p, &key, head), "TokensStayInRing");
+    e.keyed_fails(e.stake_as_is(p, &key, head), &holder, "TokensStayInRing");
     // relay fee nonzero, capped and covered by the funding, sent by the config's relayer
     for f in [0, MAX_RELAY_FEE + 1] {
         e.stake_fee = f;
-        e.relay_fails(e.stake_ix(MIN_STAKE, &key, head), "BadRelayFee");
+        e.keyed_fails(e.stake_ix(MIN_STAKE, &key, head), &holder, "BadRelayFee");
     }
     e.stake_fee = MAX_RELAY_FEE;
-    e.relay_fails(e.stake_ix(MIN_STAKE, &key, head), "Unfunded");
+    e.keyed_fails(e.stake_ix(MIN_STAKE, &key, head), &holder, "Unfunded");
     let (r, stranger) = (e.relayer.insecure_clone(), Keypair::new());
     e.svm.airdrop(&stranger.pubkey(), SOL).unwrap();
     let mut ix = e.stake_ix(MIN_STAKE, &key, head);
-    ix.accounts[8].pubkey = stranger.pubkey();
-    e.fails(&[ix], &[&stranger, &r], "NotRelayer");
-    // one stake per key
+    ix.accounts[9].pubkey = stranger.pubkey();
+    e.fails(&[ix], &[&stranger, &r, &holder], "NotRelayer");
+    // only its key opens it, so nobody takes a holder's stake address first
     e.stake_fee = fee;
+    let mut ix = e.stake_ix(MIN_STAKE, &key, head);
+    ix.accounts[4].is_signer = false;
+    e.relay_fails(ix, "AccountNotSigner");
+    let thief = Keypair::new();
+    let theirs = stake_terms(&mint, fee, &thief.pubkey(), &head);
+    let mut ix = e.stake_as_is(e.token_payment(MIN_STAKE).signing(theirs), &thief.pubkey(), head);
+    ix.accounts[3].pubkey = stake_of(&mint, &key);
+    e.keyed_fails(ix, &thief, "ConstraintSeeds");
+    // one stake per key
     let before = e.lamports(&r.pubkey());
-    e.relay_ok(e.stake_ix(MIN_STAKE, &key, head));
-    assert_eq!((e.lamports(&stake_of(&mint, &key)), e.lamports(&r.pubkey())), (rent, before + fee - SIG_FEE));
+    e.keyed(e.stake_ix(MIN_STAKE, &key, head), &holder).unwrap();
+    assert_eq!((e.lamports(&stake_of(&mint, &key)), e.lamports(&r.pubkey())), (rent, before + fee - 2 * SIG_FEE));
     e.out += fee;
     e.check_books();
-    e.relay_fails(e.stake_ix(MIN_STAKE, &key, head), "already in use");
-    e.stake_ok(MIN_STAKE, &Pubkey::new_unique(), &records(30, 3));
+    e.keyed_fails(e.stake_ix(MIN_STAKE, &key, head), &holder, "already in use");
+    e.stake_ok(MIN_STAKE, &Keypair::new(), &records(30, 3));
 }
 
 #[test]
@@ -2909,15 +2921,15 @@ fn a_stake_opens_and_ends_on_its_holders_sol_and_the_relayer_puts_up_none() {
     let mut e = Env::launched(holders());
     let got = e.buy_paying(SOL, REWARDS_FEE);
     let (key, r) = (Keypair::new(), e.relayer.insecure_clone());
-    // every relay fee set to just the network fee, the mock pool takes no tree fee
-    e.stake_fee = SIG_FEE;
+    // every relay fee set to just the network fee (the stake's key signs too), the mock pool takes no tree fee
+    e.stake_fee = 2 * SIG_FEE;
     let (rent, start) = (e.stake_rent(), e.lamports(&r.pubkey()));
     let at = stake_of(&e.mint, &key.pubkey());
-    e.relay_ok(e.exit_ix(at, SIG_FEE + rent + REFILL_SOL + SIG_FEE, SIG_FEE));
+    e.relay_ok(e.exit_ix(at, SIG_FEE + rent + REFILL_SOL + e.stake_fee, SIG_FEE));
     e.stakes.push(at);
     e.out += SIG_FEE;
-    e.relay_ok(e.stake_ix(got, &key.pubkey(), chain(&records(10, 2))[0]));
-    e.out += SIG_FEE;
+    e.keyed(e.stake_ix(got, &key.pubkey(), chain(&records(10, 2))[0]), &key).unwrap();
+    e.out += e.stake_fee;
     e.check_books();
     // ended before earning anything, the holder gets back all it opened with minus the unstake fee
     e.clock(START + HOUR / 2);
@@ -2936,8 +2948,8 @@ fn stakers_share_each_hours_rewards_by_stake_and_time_in() {
     let (tb, tc) = (got / 8, got / 8);
     let ta = 3 * tb;
     e.clock(START + 10);
-    e.stake_ok(ta, &a.pubkey(), &ra);
-    e.stake_ok(tb, &b.pubkey(), &rb);
+    e.stake_ok(ta, &a, &ra);
+    e.stake_ok(tb, &b, &rb);
     // Fees from one hour stream out over the next, split by stake among whatever is staked as it goes
     e.clock(START + 20);
     let more = e.buy_paying(10 * SOL, REWARDS_FEE);
@@ -2956,7 +2968,7 @@ fn stakers_share_each_hours_rewards_by_stake_and_time_in() {
     e.buy_paying(30 * SOL, REWARDS_FEE);
     let pot = e.curve().tail.rewards.pot;
     e.clock(START + 3 * HOUR + HOUR / 2);
-    e.stake_ok(tc, &c.pubkey(), &rc);
+    e.stake_ok(tc, &c, &rc);
     let acc1 = acc0 + (((pot / 2) as u128) << 64) / (ta + tb) as u128;
     assert_eq!((e.curve().tail.rewards.acc, e.stake_account(&c.pubkey()).acc), (acc1, acc1));
     e.clock(START + 4 * HOUR);
@@ -2975,7 +2987,7 @@ fn a_stake_is_paid_once_an_hour_to_its_records_in_turn() {
     let got = e.buy_paying(20 * SOL, REWARDS_FEE);
     let (key, recs) = (Keypair::new(), records(50, 2));
     let k = key.pubkey();
-    e.stake_ok(got / 2, &k, &recs);
+    e.stake_ok(got / 2, &key, &recs);
     let heads = chain(&recs);
     // nothing to pay before the hour after the trades
     for t in [START, START + HOUR] {
@@ -3044,8 +3056,8 @@ fn a_stake_ends_when_its_key_signs_and_any_relayer_sends_it() {
     let mut e = Env::launched(holders());
     let got = e.buy_paying(20 * SOL, REWARDS_FEE);
     let (a, b) = (Keypair::new(), Keypair::new());
-    e.stake_ok(got / 4, &a.pubkey(), &records(10, 2));
-    e.stake_ok(got / 4, &b.pubkey(), &records(20, 2));
+    e.stake_ok(got / 4, &a, &records(10, 2));
+    e.stake_ok(got / 4, &b, &records(20, 2));
     e.buy_paying(10 * SOL, REWARDS_FEE);
     e.clock(START + HOUR + HOUR / 2);
     let (r, by) = (e.relayer.insecure_clone(), Keypair::new());
@@ -3082,7 +3094,7 @@ fn a_stake_pays_its_refills_at_once_and_its_payouts_fill_it_up_again() {
     let got = e.buy_paying(30 * SOL, REWARDS_FEE);
     let (key, r) = (Keypair::new(), e.relayer.insecure_clone());
     let k = key.pubkey();
-    e.stake_ok(got, &k, &records(10, 2));
+    e.stake_ok(got, &key, &records(10, 2));
     // No payout here: five max-fee refills use up all it keeps, and the relayer is paid on the spot each time
     let start = e.lamports(&r.pubkey());
     for i in 1..=5 {
@@ -3125,7 +3137,7 @@ fn a_stake_opened_on_its_rent_alone_owes_one_refill_at_most() {
     let (a, b, r) = (Keypair::new(), Keypair::new(), e.relayer.insecure_clone());
     let recs = records(10, 4);
     for k in [&a, &b] {
-        e.stake_ok(got / 4, &k.pubkey(), &recs);
+        e.stake_ok(got / 4, k, &recs);
     }
     e.refill_ok(&a, &recs, 15_000);
     e.fails(&[e.refill_ix(&a.pubkey(), chain(&recs)[1], 5_001)], &[&r, &a], "EarnFirst");
@@ -3172,7 +3184,7 @@ fn a_payout_covers_its_costs_and_an_ending_stake_pays_what_it_owes_from_its_sol(
     let k = key.pubkey();
     // funded with rent only, nothing kept for refills
     e.stake_keeps = 0;
-    e.stake_ok(got, &k, &recs);
+    e.stake_ok(got, &key, &recs);
     e.clock(START + 2 * HOUR);
     let owed = e.owed_now(&k);
     assert!(owed < 2 * MAX_PAYOUT_FEE && owed + 1 >= 14_000, "{owed}");
@@ -3192,7 +3204,7 @@ fn rewards_wait_while_nobody_stakes() {
     // hours go by with nothing staked. a stake made then gets all of it over the hour after the one it's made in
     e.clock(START + 5 * HOUR + 100);
     let (key, recs) = (Keypair::new(), records(10, 2));
-    e.stake_ok(got, &key.pubkey(), &recs);
+    e.stake_ok(got, &key, &recs);
     let c = e.curve().tail.rewards;
     assert_eq!((c.pot, c.stream, c.window_end), (pot, 0, START + 6 * HOUR));
     e.clock(START + 7 * HOUR);
@@ -3209,7 +3221,7 @@ fn rewards_wait_while_nobody_stakes() {
     e.unstake_ok(&key, &r, 0);
     let (next, recs) = (Keypair::new(), records(20, 2));
     e.clock(START + 9 * HOUR + 10);
-    e.stake_ok(got, &next.pubkey(), &recs);
+    e.stake_ok(got, &next, &recs);
     assert_eq!(e.curve().tail.rewards.pot, pot - pot / 2);
     e.clock(START + 11 * HOUR);
     let owed = e.owed_now(&next.pubkey());
@@ -3250,7 +3262,7 @@ fn stakes_trades_and_payouts_in_any_order_keep_the_books() {
                 let (key, recs) = (Keypair::new(), records(10 + (step % 100) as u8, 3));
                 e.stake_fee = 1 + rand(MAX_RELAY_FEE / 10);
                 e.stake_keeps = if rand(3) == 0 { rand(REFILL_SOL) } else { REFILL_SOL };
-                e.stake_ok(MIN_STAKE + rand(free - MIN_STAKE + 1), &key.pubkey(), &recs);
+                e.stake_ok(MIN_STAKE + rand(free - MIN_STAKE + 1), &key, &recs);
                 stakes.push((key, recs, 0));
             }
             4 if !stakes.is_empty() => {
@@ -3306,7 +3318,7 @@ fn stakes_trades_and_payouts_in_any_order_keep_the_books() {
     assert!(left <= held && held - left <= settles, "{held} {left} {settles}");
     // and the next stake gets all of it within 2 hours
     let (key, recs) = (Keypair::new(), records(1, 2));
-    e.stake_ok(e.ring_tokens(), &key.pubkey(), &recs);
+    e.stake_ok(e.ring_tokens(), &key, &recs);
     e.clock(e.now() + 2 * HOUR);
     let owed = e.owed_now(&key.pubkey());
     assert!(owed <= left && owed + 2 >= left, "{owed} {left}");
@@ -3320,7 +3332,7 @@ fn a_coin_with_stakes_open_doesnt_close() {
     let mut e = Env::launched(holders());
     let got = e.buy_paying(10 * SOL, REWARDS_FEE);
     let key = Keypair::new();
-    e.stake_ok(got, &key.pubkey(), &records(10, 2));
+    e.stake_ok(got, &key, &records(10, 2));
     let (a, r, mint, to) = (e.authority.insecure_clone(), e.relayer.insecure_clone(), e.mint, Pubkey::new_unique());
     e.fails(&[e.close_ix(&a.pubkey(), &mint, &to)], &[&a], "StakesOpen");
     e.unstake_ok(&key, &r, 0);
@@ -3335,7 +3347,7 @@ fn rewards_compute_units_leave_room_for_the_pool() {
     let (key, recs) = (Keypair::new_from_array([0x70; 32]), records(70, 2));
     let heads = chain(&recs);
     e.fund_stake(&key.pubkey(), e.stake_rent() + REFILL_SOL + e.stake_fee);
-    let stake = e.relay_ok(e.stake_ix(got / 2, &key.pubkey(), heads[0])).compute_units_consumed;
+    let stake = e.keyed(e.stake_ix(got / 2, &key.pubkey(), heads[0]), &key).unwrap().compute_units_consumed;
     let buy = e.relay_ok(e.buy_ix(SOL, 0, recipient(1), None)).compute_units_consumed;
     e.clock(START + 2 * HOUR + 10);
     let streaming = e.relay_ok(e.buy_ix(SOL, 0, recipient(1), None)).compute_units_consumed;
@@ -3522,7 +3534,7 @@ fn a_floor_coin_takes_no_stakes_has_no_creator_and_its_first_buy_feeds_the_floor
     assert_eq!((c.tail.rewards.kind, c.fees_owed, c.tail.rewards.held), (FLOOR, q.fee - part, part));
     e.check_books();
     let (key, r) = (Keypair::new(), e.relayer.insecure_clone());
-    e.relay_fails(e.stake_ix(MIN_STAKE, &key.pubkey(), chain(&records(20, 2))[0]), "NotForHolders");
+    e.keyed_fails(e.stake_ix(MIN_STAKE, &key.pubkey(), chain(&records(20, 2))[0]), &key, "NotForHolders");
     e.fails(&[e.claim_creator_ix(&key.pubkey(), &r.pubkey(), recipient(9), 0)], &[&r, &key], "NotCreator");
 }
 
@@ -3599,18 +3611,18 @@ fn a_loan_goes_out_only_as_its_payment_signs_and_only_on_a_loans_coin() {
         e.mint = mint;
         let fee = e.curve().fee_bps;
         let got = e.buy_paying(10 * SOL, fee);
-        e.borrow_fails(e.borrow_ix(got / 2, &key, 0), &lender, "NoLoans");
+        e.keyed_fails(e.borrow_ix(got / 2, &key, 0), &lender, "NoLoans");
     }
     e.mint = e.create_launch("Loans", "LEND", "", loans()).0;
     let got = e.buy_paying(40 * SOL, REWARDS_FEE);
     let (mint, tree, part, fee, rent) = (e.mint, e.tree, got / 4, e.stake_fee, e.loan_rent());
     // the holder's SOL opens it: nothing sent ahead, or 1 short of rent + fee, is refused
-    e.borrow_fails(e.borrow_ix(part, &key, 0), &lender, "Unfunded");
+    e.keyed_fails(e.borrow_ix(part, &key, 0), &lender, "Unfunded");
     e.fund_loan(&key, rent + fee - 1);
-    e.borrow_fails(e.borrow_ix(part, &key, 0), &lender, "Unfunded");
+    e.keyed_fails(e.borrow_ix(part, &key, 0), &lender, "Unfunded");
     e.fund_loan(&key, 1);
     // unsigned, or signed as a sale or a hand in, for another coin, tree, relay fee, recipient or key
-    e.borrow_fails(e.borrow_as_is(e.token_payment(part), &key, 0, recipient(6)), &lender, "TermsNotSigned");
+    e.keyed_fails(e.borrow_as_is(e.token_payment(part), &key, 0, recipient(6)), &lender, "TermsNotSigned");
     for t in [
         terms(SELL_TERMS, &mint, &tree, fee, &recipient(6), None),
         terms(HAND_IN_TERMS, &mint, &tree, fee, &recipient(6), None),
@@ -3620,28 +3632,28 @@ fn a_loan_goes_out_only_as_its_payment_signs_and_only_on_a_loans_coin() {
         borrow_terms(&mint, &tree, fee, &recipient(7), &key),
         borrow_terms(&mint, &tree, fee, &recipient(6), &Pubkey::new_unique()),
     ] {
-        e.borrow_fails(e.borrow_as_is(e.token_payment(part).signing(t), &key, 0, recipient(6)), &lender, "TermsNotSigned");
+        e.keyed_fails(e.borrow_as_is(e.token_payment(part).signing(t), &key, 0, recipient(6)), &lender, "TermsNotSigned");
     }
     let signed = borrow_terms(&mint, &tree, fee, &recipient(6), &key);
     for to in altered(&recipient(6)) {
-        e.borrow_fails(e.borrow_as_is(e.token_payment(part).signing(signed), &key, 0, to), &lender, "TermsNotSigned");
+        e.keyed_fails(e.borrow_as_is(e.token_payment(part).signing(signed), &key, 0, to), &lender, "TermsNotSigned");
     }
     // tokens out of the ring into the curve's token acct, nothing else
     let mut p = e.token_payment(part).signing(signed);
     p.data[0] = RING_DEPOSIT;
-    e.borrow_fails(e.borrow_as_is(p, &key, 0, recipient(6)), &lender, "BadPayment");
-    e.borrow_fails(e.borrow_as_is(e.sol_payment(SOL).signing(signed), &key, 0, recipient(6)), &lender, "BadPayment");
+    e.keyed_fails(e.borrow_as_is(p, &key, 0, recipient(6)), &lender, "BadPayment");
+    e.keyed_fails(e.borrow_as_is(e.sol_payment(SOL).signing(signed), &key, 0, recipient(6)), &lender, "BadPayment");
     let elsewhere = e.token_account(&Pubkey::new_unique(), &mint, 0);
-    e.borrow_fails(e.borrow_as_is(e.transfer(&[Leg::Tokens(part, mint, elsewhere)], &notes()).signing(signed), &key, 0, recipient(6)), &lender, "TokensStayInRing");
-    e.borrow_fails(e.borrow_as_is(e.transfer(&[Leg::Tokens(part, mint, token_vault_of(&mint))], &leaving()).signing(signed), &key, 0, recipient(6)), &lender, "NoteOutsideRing");
+    e.keyed_fails(e.borrow_as_is(e.transfer(&[Leg::Tokens(part, mint, elsewhere)], &notes()).signing(signed), &key, 0, recipient(6)), &lender, "TokensStayInRing");
+    e.keyed_fails(e.borrow_as_is(e.transfer(&[Leg::Tokens(part, mint, token_vault_of(&mint))], &leaving()).signing(signed), &key, 0, recipient(6)), &lender, "NoteOutsideRing");
     // dust, slippage, a relay fee of 0 or over the cap, a relayer the config doesnt trust
-    e.borrow_fails(e.borrow_ix(1, &key, 0), &lender, "TooSmall");
+    e.keyed_fails(e.borrow_ix(1, &key, 0), &lender, "TooSmall");
     let r = e.curve().tail.rewards;
     let sol = math::loan(r.held, r.paid, e.mint_account().supply, part).unwrap();
-    e.borrow_fails(e.borrow_ix(part, &key, sol + 1), &lender, "Slippage");
+    e.keyed_fails(e.borrow_ix(part, &key, sol + 1), &lender, "Slippage");
     for f in [0, MAX_RELAY_FEE + 1] {
         e.stake_fee = f;
-        e.borrow_fails(e.borrow_ix(part, &key, 0), &lender, "BadRelayFee");
+        e.keyed_fails(e.borrow_ix(part, &key, 0), &lender, "BadRelayFee");
     }
     e.stake_fee = fee;
     let (r, stranger) = (e.relayer.insecure_clone(), Keypair::new());
@@ -3657,15 +3669,15 @@ fn a_loan_goes_out_only_as_its_payment_signs_and_only_on_a_loans_coin() {
     let theirs = borrow_terms(&mint, &tree, fee, &recipient(6), &thief.pubkey());
     let mut ix = e.borrow_as_is(e.token_payment(part).signing(theirs), &thief.pubkey(), 0, recipient(6));
     ix.accounts[4].pubkey = loan_of(&mint, &key);
-    e.borrow_fails(ix, &thief, "ConstraintSeeds");
+    e.keyed_fails(ix, &thief, "ConstraintSeeds");
     // none of that moved anything, signed right it goes through, one loan per key
     e.check_books();
     let before = e.lamports(&r.pubkey());
-    e.borrow_send(e.borrow_ix(part, &key, sol), &lender).unwrap();
+    e.keyed(e.borrow_ix(part, &key, sol), &lender).unwrap();
     assert_eq!((e.lamports(&loan_of(&mint, &key)), e.lamports(&r.pubkey())), (rent, before + fee - 2 * SIG_FEE));
     e.out += fee;
     e.check_books();
-    e.borrow_fails(e.borrow_ix(part, &key, 0), &lender, "already in use");
+    e.keyed_fails(e.borrow_ix(part, &key, 0), &lender, "already in use");
     e.borrow_ok(part, &Keypair::new());
 }
 
@@ -3790,7 +3802,7 @@ fn a_loans_coin_takes_no_stakes_or_hand_ins_has_no_creator_and_its_first_buy_fee
     assert_eq!((c.tail.rewards.kind, c.fees_owed, c.tail.rewards.held), (LOANS, q.fee - part, part));
     e.check_books();
     let (key, r) = (Keypair::new(), e.relayer.insecure_clone());
-    e.relay_fails(e.stake_ix(MIN_STAKE, &key.pubkey(), chain(&records(20, 2))[0]), "NotForHolders");
+    e.keyed_fails(e.stake_ix(MIN_STAKE, &key.pubkey(), chain(&records(20, 2))[0]), &key, "NotForHolders");
     e.relay_fails(e.hand_in_ix(MIN_STAKE, 0, recipient(5)), "NoFloor");
     e.fails(&[e.claim_creator_ix(&key.pubkey(), &r.pubkey(), recipient(9), 0)], &[&r, &key], "NotCreator");
 }
@@ -3815,11 +3827,11 @@ fn loans_compute_units_leave_room_for_the_pool() {
     let r = e.relayer.insecure_clone();
     let (a, b) = (Keypair::new_from_array([0x71; 32]), Keypair::new_from_array([0x72; 32]));
     e.fund_loan(&a.pubkey(), e.loan_rent() + e.stake_fee);
-    let curve = e.borrow_send(e.borrow_ix(got / 4, &a.pubkey(), 0), &a).unwrap().compute_units_consumed;
+    let curve = e.keyed(e.borrow_ix(got / 4, &a.pubkey(), 0), &a).unwrap().compute_units_consumed;
     e.relay_ok(e.buy_ix(200 * SOL, 0, recipient(3), Some(recipient(4))));
     assert!(e.curve().bonded);
     e.fund_loan(&b.pubkey(), e.loan_rent() + e.stake_fee);
-    let pool = e.borrow_send(e.borrow_ix(got / 4, &b.pubkey(), 0), &b).unwrap().compute_units_consumed;
+    let pool = e.keyed(e.borrow_ix(got / 4, &b.pubkey(), 0), &b).unwrap().compute_units_consumed;
     let owed = e.loan_account(&a.pubkey()).owed;
     let repay = e.ok(&[e.repay_ix(owed, &a.pubkey(), 0)], &[&r, &a]).compute_units_consumed;
     println!("compute units with the mock pool: borrow {curve}, in the pool {pool}, repay {repay}");
