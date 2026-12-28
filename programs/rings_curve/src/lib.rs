@@ -174,7 +174,7 @@ pub struct Payee {
 
 /// Optional create args. Only encoded when set (opening in full if a payee follows) so older clients' calls decode:
 /// nothing, the opening (fee_bps u16 + seconds u32, LE), or the opening + the payee kind byte (+ the key for CREATOR).
-/// Hand-written codec, no IDL describes it or `Tail`, clients write these bytes themselves.
+/// Hand-written codec, the IDL marks it and `Tail` custom (src/idl.rs), clients write these bytes themselves.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct Launch {
     pub opening: Opening,
@@ -3518,3 +3518,6 @@ pub enum CurveError {
     #[msg("This coin has no loans")]
     NoLoans,
 }
+
+#[cfg(feature = "idl-build")]
+mod idl;

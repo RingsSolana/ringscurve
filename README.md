@@ -21,8 +21,7 @@ SOL, so 0.3 to 4.2).
 - `programs/rings_curve/tests` - LiteSVM tests
 - `tests/` - stand-ins the tests load (the pool, a swap and a cpi caller), never deployed
 
-There's no IDL, `idl-build` doesn't compile. The launch args, the curve's tail and the relayer list are encoded by
-hand, see the codecs in lib.rs.
+The IDL marks the launch args and the curve's tail custom: they're encoded by hand, see the codecs in lib.rs.
 
 ## Build and test
 

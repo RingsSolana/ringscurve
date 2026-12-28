@@ -6,8 +6,12 @@ resolver = "2"
 
 [workspace.package]
 edition = "2021"
-# The SBF build runs on platform-tools v1.54 (Rust 1.89); host builds (the tests) use rust-toolchain.toml.
+# The SBF build runs on platform-tools v1.54 (Rust 1.89); host builds (IDL, tests) use rust-toolchain.toml.
 rust-version = "1.89.0"
+
+# the image solana-verify builds in
+[workspace.metadata.cli]
+solana = "4.3.2"
 
 [profile.release]
 overflow-checks = true
