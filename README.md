@@ -10,6 +10,9 @@ locked in the curve, with no deadline and no interest, and `repay` brings the sa
 Trades only happen inside the program's ring in Helius's shielded pool. A relayer sends them for the trader (ours, or
 one the upgrade authority adds to the list), so the trader's wallet never shows up in a trade.
 
+The app that runs terminal.rings.run and curve.rings.run is in
+[ringsterminal](https://github.com/RingsSolana/ringsterminal).
+
 Live on devnet as `BGKujTTHo42nrHgaU6hJ9X8Wuzy2rMNwaiQssfvqring`, built with the `devnet` feature (a hundredth of the
 SOL, so 0.3 to 4.2).
 
@@ -36,3 +39,7 @@ cargo test -p rings_curve --features devnet
 ```
 
 The tests won't load a .so that's older than its sources, so build again after changing anything.
+
+## License
+
+MIT
